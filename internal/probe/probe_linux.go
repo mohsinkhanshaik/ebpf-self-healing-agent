@@ -22,6 +22,7 @@ import (
 	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
 
+	"github.com/mohsinkhanshaik/ebpf-self-healing-agent/internal/cgroups"
 	"github.com/mohsinkhanshaik/ebpf-self-healing-agent/internal/signals"
 )
 
@@ -35,15 +36,17 @@ type Probe struct {
 	rd       *ringbuf.Reader
 	attached []string
 	log      *slog.Logger
+	cgroups  *cgroups.Resolver
 }
 
 // Load loads the programs, configures watched process names and attaches
 // every hook the kernel supports. It fails only if nothing could attach.
-func Load(watchComms []string, log *slog.Logger) (*Probe, error) {
+// res attributes events to cgroups, units and pods; it may be nil.
+func Load(watchComms []string, res *cgroups.Resolver, log *slog.Logger) (*Probe, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("remove memlock rlimit: %w", err)
 	}
-	p := &Probe{log: log}
+	p := &Probe{log: log, cgroups: res}
 	if err := loadAgentObjects(&p.objs, nil); err != nil {
 		var ve *ebpf.VerifierError
 		if errors.As(err, &ve) {
@@ -58,12 +61,8 @@ func Load(watchComms []string, log *slog.Logger) (*Probe, error) {
 		}
 	}()
 
-	for _, c := range watchComms {
-		var key [16]byte
-		copy(key[:15], c)
-		if err := p.objs.WatchedComms.Put(key, uint8(1)); err != nil {
-			return nil, fmt.Errorf("watch %q: %w", c, err)
-		}
+	if err := p.SetWatched(watchComms); err != nil {
+		return nil, err
 	}
 
 	type hook struct {
@@ -109,6 +108,44 @@ func Load(watchComms []string, log *slog.Logger) (*Probe, error) {
 // Attached lists the hooks that are live.
 func (p *Probe) Attached() []string { return p.attached }
 
+func commKey(c string) [16]byte {
+	var key [16]byte
+	copy(key[:15], c)
+	return key
+}
+
+// SetWatched replaces the set of process names whose exits the kernel
+// reports. It is safe to call while the probe is running (config reload).
+func (p *Probe) SetWatched(comms []string) error {
+	want := make(map[[16]byte]bool, len(comms))
+	for _, c := range comms {
+		want[commKey(c)] = true
+	}
+	var stale [][16]byte
+	var k [16]byte
+	var v uint8
+	it := p.objs.WatchedComms.Iterate()
+	for it.Next(&k, &v) {
+		if !want[k] {
+			stale = append(stale, k)
+		}
+	}
+	if err := it.Err(); err != nil {
+		return fmt.Errorf("list watched processes: %w", err)
+	}
+	for _, k := range stale {
+		if err := p.objs.WatchedComms.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return fmt.Errorf("unwatch %q: %w", cString(k[:]), err)
+		}
+	}
+	for k := range want {
+		if err := p.objs.WatchedComms.Put(k, uint8(1)); err != nil {
+			return fmt.Errorf("watch %q: %w", cString(k[:]), err)
+		}
+	}
+	return nil
+}
+
 // Run streams events to out until ctx is cancelled.
 func (p *Probe) Run(ctx context.Context, out chan<- signals.Event, pollEvery time.Duration) error {
 	go func() {
@@ -129,7 +166,7 @@ func (p *Probe) Run(ctx context.Context, out chan<- signals.Event, pollEvery tim
 		if err := binary.Read(bytes.NewReader(rec.RawSample), binary.NativeEndian, &raw); err != nil {
 			continue
 		}
-		ev, ok := decode(raw)
+		ev, ok := p.decode(raw)
 		if !ok {
 			continue
 		}
@@ -141,11 +178,12 @@ func (p *Probe) Run(ctx context.Context, out chan<- signals.Event, pollEvery tim
 	}
 }
 
-func decode(raw agentEvent) (signals.Event, bool) {
+func (p *Probe) decode(raw agentEvent) (signals.Event, bool) {
 	ev := signals.Event{
-		Time: time.Now(),
-		PID:  raw.Pid,
-		Comm: cString(raw.Comm[:]),
+		Time:     time.Now(),
+		PID:      raw.Pid,
+		Comm:     cString(raw.Comm[:]),
+		CgroupID: raw.CgroupId,
 	}
 	switch raw.Kind {
 	case 1:
@@ -163,6 +201,11 @@ func decode(raw agentEvent) (signals.Event, bool) {
 	default:
 		return ev, false
 	}
+	// Exits and self-inflicted crash signals carry the cgroup ID read in the
+	// victim's own context. Otherwise (OOM kills, signals sent by another
+	// process) the cgroup comes from /proc while the process is still there.
+	info := p.cgroups.Lookup(ev.CgroupID, ev.PID)
+	ev.Cgroup, ev.Unit, ev.PodUID, ev.ContainerID = info.Path, info.Unit, info.PodUID, info.ContainerID
 	return ev, true
 }
 
@@ -214,12 +257,20 @@ func (p *Probe) pollRetransmits(ctx context.Context, out chan<- signals.Event, e
 	}
 }
 
+const afInet6 = 10
+
 func destString(k agentConnKey) string {
-	var a [4]byte
-	binary.NativeEndian.PutUint32(a[:], k.Daddr)
 	var pb [2]byte
 	binary.NativeEndian.PutUint16(pb[:], k.Dport)
-	return netip.AddrPortFrom(netip.AddrFrom4(a), binary.BigEndian.Uint16(pb[:])).String()
+	port := binary.BigEndian.Uint16(pb[:])
+	var addr netip.Addr
+	if k.Family == afInet6 {
+		// IPv4-mapped addresses (dual-stack sockets) are reported as IPv4.
+		addr = netip.AddrFrom16(k.Daddr).Unmap()
+	} else {
+		addr = netip.AddrFrom4([4]byte(k.Daddr[:4]))
+	}
+	return netip.AddrPortFrom(addr, port).String()
 }
 
 func procComm(pid uint32) string {

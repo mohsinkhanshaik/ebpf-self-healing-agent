@@ -3,6 +3,8 @@ node_name: ""                  # defaults to the hostname
 dry_run: false
 metrics_addr: ":9464"
 retransmit_poll_interval: 1s
+state_file: /var/lib/healerd/state.json  # open circuits survive agent restarts
+# api_token_file: /etc/healerd/token     # require a bearer token for POST endpoints
 
 rules:
   # The API keeps getting OOM-killed: restart it, but stop after 3 restarts an
@@ -40,6 +42,26 @@ rules:
       type: exec
       command: ["/usr/local/bin/collect-diagnostics", "--pid=${PID}", "--comm=${COMM}", "--node=${NODE}"]
 
+  # Any systemd service that segfaults gets restarted - the unit is read from
+  # the crashing process's cgroup, so one rule covers every service.
+  - name: any-service-segfault
+    signal: crash_signal
+    match: { cgroup: "/system.slice/*.service", signals: [11] }
+    cooldown: 5m
+    max_per_hour: 2
+    action: { type: restart_systemd, unit: "${UNIT}" }
+    escalate: { webhook: "https://hooks.slack.com/services/REPLACE/ME" }
+
+  # On Kubernetes: a pod whose containers keep getting OOM-killed is deleted so
+  # its controller reschedules it, instead of crash-looping in place.
+  - name: pod-oom-reschedule
+    signal: oom_kill
+    match: { cgroup: "/kubepods.slice/**" }
+    threshold: 3
+    window: 10m
+    cooldown: 10m
+    action: { type: delete_pod }
+
   # The database link is lossy: more than 200 retransmits to Postgres in 30s.
   # On Kubernetes, cordon the node so new pods land somewhere healthier.
   - name: db-path-degraded
@@ -51,3 +73,12 @@ rules:
     max_per_hour: 1
     action: { type: cordon_node }
     escalate: { webhook: "https://hooks.slack.com/services/REPLACE/ME" }
+
+  # Same, for an IPv6 replica.
+  - name: db-replica-v6-degraded
+    signal: tcp_retransmit
+    match: { dest: "[2001:db8:12::5]:5432" }
+    threshold: 200
+    window: 30s
+    cooldown: 15m
+    action: { type: webhook, url: "https://hooks.example.com/healerd/${RULE}" }

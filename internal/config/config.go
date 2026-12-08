@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/mohsinkhanshaik/ebpf-self-healing-agent/internal/cgroups"
 	"github.com/mohsinkhanshaik/ebpf-self-healing-agent/internal/signals"
 )
 
@@ -21,6 +23,7 @@ const (
 	ActionExec           = "exec"
 	ActionWebhook        = "webhook"
 	ActionCordonNode     = "cordon_node"
+	ActionDeletePod      = "delete_pod"
 )
 
 // Config is the whole policy file.
@@ -29,7 +32,21 @@ type Config struct {
 	DryRun         bool          `yaml:"dry_run"`
 	MetricsAddr    string        `yaml:"metrics_addr"`
 	RetransmitPoll time.Duration `yaml:"retransmit_poll_interval"`
-	Rules          []Rule        `yaml:"rules"`
+
+	// StateFile persists circuit breakers, budgets and cooldowns across
+	// restarts, so restarting the agent never re-arms a rule a human has not
+	// reset. Empty disables persistence.
+	StateFile string `yaml:"state_file"`
+	// CgroupRoot is the cgroup v2 mount used to attribute events to units,
+	// containers and pods. Defaults to $HEALERD_CGROUP_ROOT or /sys/fs/cgroup.
+	CgroupRoot string `yaml:"cgroup_root"`
+	// APITokenFile holds a bearer token required for mutating HTTP endpoints
+	// (POST /rules/{name}/reset). $HEALERD_API_TOKEN also works.
+	APITokenFile string `yaml:"api_token_file"`
+	// HistorySize is how many recent decisions GET /incidents keeps.
+	HistorySize int `yaml:"history_size"`
+
+	Rules []Rule `yaml:"rules"`
 }
 
 // Rule maps a signal pattern to a remediation.
@@ -53,6 +70,11 @@ type Match struct {
 	Dest         string `yaml:"dest"`
 	Signals      []int  `yaml:"signals"`
 	OnlyFailures bool   `yaml:"only_failures"`
+	// Cgroup matches the cgroup path: a prefix ("/system.slice") or a glob
+	// ("/kubepods.slice/**", "/system.slice/*.service").
+	Cgroup string `yaml:"cgroup"`
+	// Unit matches the systemd unit owning the process ("api.service", "worker@*.service").
+	Unit string `yaml:"unit"`
 }
 
 // Action is what the agent does when a rule fires.
@@ -115,6 +137,15 @@ func (c *Config) applyDefaults() {
 	if c.RetransmitPoll == 0 {
 		c.RetransmitPoll = time.Second
 	}
+	if c.CgroupRoot == "" {
+		c.CgroupRoot = os.Getenv("HEALERD_CGROUP_ROOT")
+	}
+	if c.CgroupRoot == "" {
+		c.CgroupRoot = "/sys/fs/cgroup"
+	}
+	if c.HistorySize == 0 {
+		c.HistorySize = 200
+	}
 	for i := range c.Rules {
 		r := &c.Rules[i]
 		if r.Threshold == 0 {
@@ -155,6 +186,9 @@ func (c *Config) Validate() error {
 	if len(c.Rules) == 0 {
 		errs = append(errs, errors.New("no rules defined"))
 	}
+	if c.HistorySize < 0 {
+		errs = append(errs, errors.New("history_size must not be negative"))
+	}
 	seen := map[string]bool{}
 	for i, r := range c.Rules {
 		bad := func(format string, a ...any) {
@@ -178,7 +212,24 @@ func (c *Config) Validate() error {
 		}
 		if r.Match.Dest != "" {
 			if _, err := netip.ParseAddrPort(r.Match.Dest); err != nil {
-				bad("match.dest must be ip:port: %v", err)
+				bad("match.dest must be ip:port or [ipv6]:port: %v", err)
+			}
+		}
+		if r.Signal == signals.TCPRetransmit && (r.Match.Cgroup != "" || r.Match.Unit != "" || r.Match.Comm != "") {
+			bad("tcp_retransmit events are per destination and carry no process, so match.comm/cgroup/unit cannot apply")
+		}
+		if !cgroups.ValidPattern(r.Match.Cgroup) {
+			bad("invalid match.cgroup pattern %q", r.Match.Cgroup)
+		}
+		if !cgroups.ValidPattern(r.Match.Unit) {
+			bad("invalid match.unit pattern %q", r.Match.Unit)
+		}
+		if r.Signal == signals.TCPRetransmit {
+			all := r.Action.Unit + " " + r.Action.URL + " " + strings.Join(r.Action.Command, " ")
+			for _, v := range []string{"${UNIT}", "${CGROUP}", "${POD_UID}", "${CONTAINER_ID}"} {
+				if strings.Contains(all, v) {
+					bad("tcp_retransmit events carry no process, so %s would be empty", v)
+				}
 			}
 		}
 
@@ -200,6 +251,10 @@ func (c *Config) Validate() error {
 				bad("kill_process needs a PID, which tcp_retransmit events do not carry")
 			}
 		case ActionCordonNode:
+		case ActionDeletePod:
+			if r.Signal == signals.TCPRetransmit {
+				bad("delete_pod needs a pod, which tcp_retransmit events do not carry")
+			}
 		default:
 			bad("unknown action.type %q", r.Action.Type)
 		}
@@ -212,6 +267,23 @@ func (c *Config) Validate() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// APIToken returns the bearer token for mutating endpoints, or "" if none is
+// configured.
+func (c *Config) APIToken() (string, error) {
+	if c.APITokenFile != "" {
+		b, err := os.ReadFile(c.APITokenFile)
+		if err != nil {
+			return "", fmt.Errorf("read api_token_file: %w", err)
+		}
+		tok := strings.TrimSpace(string(b))
+		if tok == "" {
+			return "", errors.New("api_token_file is empty")
+		}
+		return tok, nil
+	}
+	return strings.TrimSpace(os.Getenv("HEALERD_API_TOKEN")), nil
 }
 
 // WatchedComms lists process names the kernel should report exits for.

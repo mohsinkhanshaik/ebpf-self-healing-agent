@@ -51,3 +51,24 @@ func TestLabelOrderDoesNotMatter(t *testing.T) {
 		t.Fatal("labels not normalized")
 	}
 }
+
+func TestGauges(t *testing.T) {
+	r := New()
+	r.Describe("up", "Is it up.")
+	r.Set("up", 1, "rule", "a")
+	r.Set("up", 0, "rule", "a")
+	r.Set("up", 1, "rule", "b")
+	r.Delete("up", "rule", "b")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, nil)
+	want := "# HELP up Is it up.\n# TYPE up gauge\nup{rule=\"a\"} 0\n"
+	if got := rec.Body.String(); got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+	var nilR *Registry
+	nilR.Set("x", 1)
+	nilR.Delete("x")
+	if nilR.Value("x") != 0 {
+		t.Fatal("nil registry value")
+	}
+}

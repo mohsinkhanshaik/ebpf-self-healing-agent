@@ -90,3 +90,84 @@ func TestExampleConfigIsValid(t *testing.T) {
 		t.Fatal("example should watch at least one process")
 	}
 }
+
+func TestAttributionAndNewOptions(t *testing.T) {
+	t.Setenv("HEALERD_CGROUP_ROOT", "")
+	c, err := Parse([]byte(`
+state_file: /var/lib/healerd/state.json
+rules:
+  - name: any-service-crash
+    signal: crash_signal
+    match: {cgroup: "/system.slice/*.service", signals: [11]}
+    action: {type: restart_systemd, unit: "${UNIT}"}
+  - name: pod-oom
+    signal: oom_kill
+    match: {cgroup: "/kubepods.slice/**"}
+    action: {type: delete_pod}
+  - name: db-v6
+    signal: tcp_retransmit
+    match: {dest: "[2001:db8::5]:5432"}
+    threshold: 100
+    action: {type: webhook, url: "http://hooks.example/${RULE}"}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.CgroupRoot != "/sys/fs/cgroup" || c.HistorySize != 200 || c.StateFile == "" {
+		t.Fatalf("defaults: %+v", c)
+	}
+}
+
+func TestAttributionValidation(t *testing.T) {
+	_, err := Parse([]byte(`
+rules:
+  - name: a
+    signal: tcp_retransmit
+    match: {unit: api.service}
+    action: {type: delete_pod}
+  - name: b
+    signal: tcp_retransmit
+    action: {type: exec, command: ["echo", "${POD_UID}"]}
+  - name: c
+    signal: oom_kill
+    match: {cgroup: "/a/**"}
+    action: {type: cordon_node}
+`))
+	if err == nil {
+		t.Fatal("expected errors")
+	}
+	for _, want := range []string{
+		"carry no process, so match.comm/cgroup/unit cannot apply",
+		"delete_pod needs a pod",
+		"${POD_UID} would be empty",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("missing error %q in:\n%v", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), "rule 2") {
+		t.Errorf("rule c is valid but was rejected:\n%v", err)
+	}
+}
+
+func TestAPIToken(t *testing.T) {
+	t.Setenv("HEALERD_API_TOKEN", " from-env \n")
+	c := &Config{}
+	if tok, err := c.APIToken(); err != nil || tok != "from-env" {
+		t.Fatalf("env token = %q, %v", tok, err)
+	}
+	f := t.TempDir() + "/token"
+	if err := os.WriteFile(f, []byte("s3cret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.APITokenFile = f
+	if tok, err := c.APIToken(); err != nil || tok != "s3cret" {
+		t.Fatalf("file token = %q, %v", tok, err)
+	}
+	if err := os.WriteFile(f, []byte("  \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.APIToken(); err == nil {
+		t.Fatal("empty token file should be an error")
+	}
+}
