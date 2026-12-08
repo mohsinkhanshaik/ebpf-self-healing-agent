@@ -7,9 +7,15 @@
 {"kind":"process_exit","pid":5200,"comm":"queue-worker"}
 {"kind":"process_exit","pid":5201,"comm":"queue-worker","exit_status":1}
 {"kind":"process_exit","pid":5202,"comm":"queue-worker","signal":11}
-# a segfault elsewhere
-{"kind":"crash_signal","pid":6001,"comm":"image-resizer","signal":11}
+# a segfault elsewhere; it is a systemd service, so the generic rule restarts its unit
+{"kind":"crash_signal","pid":6001,"comm":"image-resizer","signal":11,"cgroup":"/system.slice/image-resizer.service","unit":"image-resizer.service"}
+# a pod is OOM-killed three times in ten minutes: it gets rescheduled
+{"kind":"oom_kill","pid":7001,"comm":"java","cgroup":"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod0b6e5c1a_2f3d_4e5f_8a9b_0c1d2e3f4a5b.slice","pod_uid":"0b6e5c1a-2f3d-4e5f-8a9b-0c1d2e3f4a5b"}
+{"kind":"oom_kill","pid":7002,"comm":"java","cgroup":"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod0b6e5c1a_2f3d_4e5f_8a9b_0c1d2e3f4a5b.slice","pod_uid":"0b6e5c1a-2f3d-4e5f-8a9b-0c1d2e3f4a5b"}
+{"kind":"oom_kill","pid":7003,"comm":"java","cgroup":"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod0b6e5c1a_2f3d_4e5f_8a9b_0c1d2e3f4a5b.slice","pod_uid":"0b6e5c1a-2f3d-4e5f-8a9b-0c1d2e3f4a5b"}
 # retransmit bursts toward the database cross 200 in the window
 {"kind":"tcp_retransmit","dest":"10.0.12.5:5432","count":90}
 {"kind":"tcp_retransmit","dest":"10.0.99.1:443","count":500}
 {"kind":"tcp_retransmit","dest":"10.0.12.5:5432","count":130}
+# and toward the IPv6 replica
+{"kind":"tcp_retransmit","dest":"[2001:db8:12::5]:5432","count":250}

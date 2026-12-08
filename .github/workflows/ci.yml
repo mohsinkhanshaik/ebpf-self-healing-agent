@@ -27,6 +27,11 @@ jobs:
       - name: Vet
         run: make vet
 
+      - name: Engine and replay build on every OS
+        run: |
+          GOOS=windows go vet ./...
+          GOOS=darwin go build ./...
+
       - name: Unit tests
         run: make test
 

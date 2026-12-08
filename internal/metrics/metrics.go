@@ -1,4 +1,5 @@
-// Package metrics is a tiny dependency-free Prometheus counter registry.
+// Package metrics is a tiny dependency-free Prometheus registry for counters
+// and gauges.
 package metrics
 
 import (
@@ -9,11 +10,13 @@ import (
 	"sync"
 )
 
-// Registry holds counters. A nil *Registry is valid and discards updates.
+// Registry holds counters and gauges. A nil *Registry is valid and discards
+// updates.
 type Registry struct {
 	mu     sync.Mutex
 	series map[string]*series
 	help   map[string]string
+	gauges map[string]bool
 }
 
 type series struct {
@@ -24,7 +27,7 @@ type series struct {
 
 // New returns an empty registry.
 func New() *Registry {
-	return &Registry{series: map[string]*series{}, help: map[string]string{}}
+	return &Registry{series: map[string]*series{}, help: map[string]string{}, gauges: map[string]bool{}}
 }
 
 // Describe sets the HELP text for a metric.
@@ -59,8 +62,40 @@ func (r *Registry) Add(name string, v float64, labels ...string) {
 	s.value += v
 }
 
-// Value returns a counter's current value (for tests).
+// Set sets a gauge to v. A metric name is either a counter or a gauge; Set
+// marks it as a gauge.
+func (r *Registry) Set(name string, v float64, labels ...string) {
+	if r == nil {
+		return
+	}
+	ls := formatLabels(labels)
+	key := name + ls
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.gauges[name] = true
+	s, ok := r.series[key]
+	if !ok {
+		s = &series{name: name, labels: ls}
+		r.series[key] = s
+	}
+	s.value = v
+}
+
+// Delete removes one series, e.g. a gauge for a rule that no longer exists.
+func (r *Registry) Delete(name string, labels ...string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	delete(r.series, name+formatLabels(labels))
+	r.mu.Unlock()
+}
+
+// Value returns a series' current value (for tests).
 func (r *Registry) Value(name string, labels ...string) float64 {
+	if r == nil {
+		return 0
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if s, ok := r.series[name+formatLabels(labels)]; ok {
@@ -104,6 +139,10 @@ func (r *Registry) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	for k, v := range r.help {
 		help[k] = v
 	}
+	gauges := make(map[string]bool, len(r.gauges))
+	for k, v := range r.gauges {
+		gauges[k] = v
+	}
 	r.mu.Unlock()
 
 	sort.Slice(all, func(i, j int) bool {
@@ -120,7 +159,11 @@ func (r *Registry) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 			if h, ok := help[s.name]; ok {
 				fmt.Fprintf(w, "# HELP %s %s\n", s.name, h)
 			}
-			fmt.Fprintf(w, "# TYPE %s counter\n", s.name)
+			typ := "counter"
+			if gauges[s.name] {
+				typ = "gauge"
+			}
+			fmt.Fprintf(w, "# TYPE %s %s\n", s.name, typ)
 			last = s.name
 		}
 		fmt.Fprintf(w, "%s%s %g\n", s.name, s.labels, s.value)

@@ -13,7 +13,6 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/mohsinkhanshaik/ebpf-self-healing-agent/internal/config"
@@ -26,17 +25,42 @@ type Runner struct {
 	NodeName string
 	HTTP     *http.Client
 
-	// run executes a command; replaced in tests.
-	run func(ctx context.Context, name string, args ...string) error
+	// EscalateAttempts is how many times an escalation webhook is tried
+	// before giving up; EscalateBackoff is the first retry delay (doubling).
+	EscalateAttempts int
+	EscalateBackoff  time.Duration
+
+	// run executes a command; output executes one and returns its stdout.
+	// Both are replaced in tests.
+	run    func(ctx context.Context, name string, args ...string) error
+	output func(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
 // NewRunner returns a Runner that shells out to real binaries.
 func NewRunner(node string) *Runner {
 	return &Runner{
-		NodeName: node,
-		HTTP:     &http.Client{Timeout: 10 * time.Second},
-		run:      runCommand,
+		NodeName:         node,
+		HTTP:             &http.Client{Timeout: 10 * time.Second},
+		EscalateAttempts: 3,
+		EscalateBackoff:  time.Second,
+		run:              runCommand,
+		output:           commandOutput,
 	}
+}
+
+func commandOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if len(msg) > 512 {
+			msg = msg[:512] + "..."
+		}
+		return nil, fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, msg)
+	}
+	return out, nil
 }
 
 func runCommand(ctx context.Context, name string, args ...string) error {
@@ -56,15 +80,16 @@ func (r *Runner) Execute(ctx context.Context, rule config.Rule, ev signals.Event
 	a := rule.Action
 	switch a.Type {
 	case config.ActionRestartSystemd:
-		return r.run(ctx, "systemctl", "restart", r.expand(a.Unit, rule, ev))
+		unit := r.expand(a.Unit, rule, ev)
+		if unit == "" || strings.HasPrefix(unit, ".") {
+			return fmt.Errorf("no systemd unit to restart (the event was not attributed to one; unit template %q)", a.Unit)
+		}
+		return r.run(ctx, "systemctl", "restart", unit)
 	case config.ActionKillProcess:
 		if ev.PID == 0 {
 			return errors.New("event has no PID")
 		}
-		if err := syscall.Kill(int(ev.PID), syscall.Signal(a.Signal)); err != nil && !errors.Is(err, syscall.ESRCH) {
-			return fmt.Errorf("kill %d: %w", ev.PID, err)
-		}
-		return nil
+		return killPID(int(ev.PID), a.Signal)
 	case config.ActionExec:
 		args := make([]string, len(a.Command))
 		for i, s := range a.Command {
@@ -73,13 +98,16 @@ func (r *Runner) Execute(ctx context.Context, rule config.Rule, ev signals.Event
 		return r.run(ctx, args[0], args[1:]...)
 	case config.ActionCordonNode:
 		return r.run(ctx, "kubectl", "cordon", r.NodeName)
+	case config.ActionDeletePod:
+		return r.deletePod(ctx, ev)
 	case config.ActionWebhook:
 		return r.post(ctx, r.expand(a.URL, rule, ev), r.payload(rule, ev, "remediation", ""))
 	}
 	return fmt.Errorf("unknown action %q", a.Type)
 }
 
-// expand replaces ${PID}, ${COMM}, ${DEST}, ${SIGNAL}, ${NODE} and ${RULE}.
+// expand replaces ${PID}, ${COMM}, ${DEST}, ${SIGNAL}, ${NODE}, ${RULE},
+// ${CGROUP}, ${UNIT}, ${POD_UID} and ${CONTAINER_ID}.
 func (r *Runner) expand(s string, rule config.Rule, ev signals.Event) string {
 	return strings.NewReplacer(
 		"${PID}", strconv.FormatUint(uint64(ev.PID), 10),
@@ -88,7 +116,45 @@ func (r *Runner) expand(s string, rule config.Rule, ev signals.Event) string {
 		"${SIGNAL}", strconv.Itoa(ev.Signal),
 		"${NODE}", r.NodeName,
 		"${RULE}", rule.Name,
+		"${CGROUP}", ev.Cgroup,
+		"${UNIT}", ev.Unit,
+		"${POD_UID}", ev.PodUID,
+		"${CONTAINER_ID}", ev.ContainerID,
 	).Replace(s)
+}
+
+// deletePod deletes the pod that owns the event's process, so its controller
+// (Deployment, StatefulSet...) replaces it. The pod is found by UID among the
+// pods scheduled on this node, which keeps the RBAC needs to list + delete.
+func (r *Runner) deletePod(ctx context.Context, ev signals.Event) error {
+	if ev.PodUID == "" {
+		return errors.New("event is not attributed to a Kubernetes pod")
+	}
+	out, err := r.output(ctx, "kubectl", "get", "pods", "--all-namespaces",
+		"--field-selector", "spec.nodeName="+r.NodeName, "-o", "json")
+	if err != nil {
+		return err
+	}
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Name      string `json:"name"`
+				Namespace string `json:"namespace"`
+				UID       string `json:"uid"`
+			} `json:"metadata"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(out, &list); err != nil {
+		return fmt.Errorf("decode pod list: %w", err)
+	}
+	for _, p := range list.Items {
+		if p.Metadata.UID == ev.PodUID {
+			// --wait=false: the action timeout should cover the API call, not graceful shutdown.
+			return r.run(ctx, "kubectl", "delete", "pod", "--namespace", p.Metadata.Namespace,
+				p.Metadata.Name, "--wait=false")
+		}
+	}
+	return fmt.Errorf("pod %s not found on node %s (already gone?)", ev.PodUID, r.NodeName)
 }
 
 // Verify polls an HTTP endpoint until it returns 2xx or retries run out.
@@ -136,8 +202,35 @@ func (r *Runner) Escalate(ctx context.Context, rule config.Rule, reason string, 
 	if rule.Escalate == nil {
 		return nil
 	}
-	return r.post(ctx, rule.Escalate.Webhook, r.payload(rule, ev, "escalation", reason))
+	// Paging is the last line of defence, so a transient network error, a
+	// 5xx or a 429 from the webhook is retried with backoff. Other 4xx
+	// responses are configuration errors and are not retried.
+	body := r.payload(rule, ev, "escalation", reason)
+	attempts := max(r.EscalateAttempts, 1)
+	delay := r.EscalateBackoff
+	var err error
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			if serr := sleep(ctx, delay); serr != nil {
+				return fmt.Errorf("%w (gave up: %v)", err, serr)
+			}
+			delay *= 2
+		}
+		err = r.post(ctx, rule.Escalate.Webhook, body)
+		var he *httpError
+		if err == nil || (errors.As(err, &he) && he.code < 500 && he.code != http.StatusTooManyRequests) {
+			return err
+		}
+	}
+	return fmt.Errorf("after %d attempts: %w", attempts, err)
 }
+
+type httpError struct {
+	method, url, status string
+	code                int
+}
+
+func (e *httpError) Error() string { return e.method + " " + e.url + ": " + e.status }
 
 type payload struct {
 	Type   string        `json:"type"`
@@ -174,7 +267,7 @@ func (r *Runner) post(ctx context.Context, url string, body any) error {
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	resp.Body.Close()
 	if resp.StatusCode > 299 {
-		return fmt.Errorf("POST %s: %s", url, resp.Status)
+		return &httpError{method: "POST", url: url, status: resp.Status, code: resp.StatusCode}
 	}
 	return nil
 }

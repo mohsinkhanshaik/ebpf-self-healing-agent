@@ -1,15 +1,34 @@
 #!/usr/bin/env bash
 # Runs healerd against the real kernel and triggers each signal type.
-# Uses exec actions that write marker files, so nothing on the host changes.
+# Uses exec actions that write marker files, so nothing on the host changes
+# (a temporary cgroup and a dummy network interface are created and removed).
 set -uo pipefail
 
 BIN=${BIN:-./bin/healerd}
 work=$(mktemp -d)
+cg=/sys/fs/cgroup/healer-smoke.slice
 agent=""
-trap '[[ -n "$agent" ]] && kill "$agent" 2>/dev/null; rm -rf "$work"' EXIT
+cleanup() {
+  [[ -n "$agent" ]] && kill "$agent" 2>/dev/null
+  ip link del hsmoke0 2>/dev/null
+  if [[ -d "$cg" ]]; then
+    for d in "$cg"/*/; do [[ -d "$d" ]] && rmdir "$d" 2>/dev/null; done
+    rmdir "$cg" 2>/dev/null
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
 
-cat >"$work/healerd.yaml" <<EOF
+fail=0
+pass() { echo "PASS  $1"; }
+flunk() { echo "FAIL  $1"; fail=1; }
+skip() { echo "SKIP  $1"; }
+
+write_config() {
+  cat >"$work/healerd.yaml" <<EOF
 metrics_addr: "127.0.0.1:19464"
+state_file: "$work/state/healerd.json"
+retransmit_poll_interval: 500ms
 rules:
   - name: exit-watch
     signal: process_exit
@@ -19,7 +38,39 @@ rules:
     signal: crash_signal
     match: { comm: smoke-victim, signals: [11] }
     action: { type: exec, command: ["touch", "$work/segv.fired"] }
+  # Attribution: only fires for processes in the smoke cgroup, and records
+  # what the agent resolved.
+  - name: cgroup-exit
+    signal: process_exit
+    match: { comm: smoke-victim, cgroup: "/healer-smoke.slice/**" }
+    action: { type: exec, command: ["sh", "-c", "echo \${CGROUP} \${UNIT} > $work/cgroup-exit.out"] }
+  - name: cgroup-crash
+    signal: crash_signal
+    match: { cgroup: "/healer-smoke.slice", unit: "victim.service", signals: [11] }
+    action: { type: exec, command: ["sh", "-c", "echo \${CGROUP} \${UNIT} > $work/cgroup-crash.out"] }
+  - name: retrans-v4
+    signal: tcp_retransmit
+    match: { dest: "10.254.77.2:5432" }
+    threshold: 2
+    action: { type: exec, command: ["touch", "$work/retrans-v4.fired"] }
+  - name: retrans-v6
+    signal: tcp_retransmit
+    match: { dest: "[fd00:77::2]:5432" }
+    threshold: 2
+    action: { type: exec, command: ["touch", "$work/retrans-v6.fired"] }
 EOF
+  if [[ "${1:-}" == "with-late-rule" ]]; then
+    cat >>"$work/healerd.yaml" <<EOF
+  - name: late-exit
+    signal: process_exit
+    match: { comm: smoke-late }
+    action: { type: exec, command: ["touch", "$work/late.fired"] }
+EOF
+  fi
+}
+
+write_config
+"$BIN" -config "$work/healerd.yaml" -check || { echo "FAIL  config check"; exit 1; }
 
 "$BIN" -config "$work/healerd.yaml" >"$work/agent.log" 2>&1 &
 agent=$!
@@ -28,18 +79,70 @@ for _ in $(seq 50); do
   sleep 0.2
 done
 
-# A process named smoke-victim that segfaults (kill -SEGV generates the signal).
-cp "$(command -v sleep)" "$work/smoke-victim"
-"$work/smoke-victim" 30 &
+echo "== crash signal and abnormal exit"
+# A process named smoke-victim, started inside a cgroup that looks like a
+# systemd unit, that segfaults (kill -SEGV generates the signal).
+mkdir -p "$cg/victim.service"
+cp "$(type -P sleep)" "$work/smoke-victim"
+bash -c "echo \$\$ > $cg/victim.service/cgroup.procs && exec $work/smoke-victim 30" &
 victim=$!
 sleep 0.5
 kill -SEGV "$victim"
 wait "$victim" 2>/dev/null
-sleep 1
+# And one that crashes itself, like a real segfault or abort() does.
+bash -c "echo \$\$ > $cg/victim.service/cgroup.procs && kill -SEGV \$\$" 2>/dev/null
+sleep 1.5
 
-fail=0
 for f in exit segv; do
-  if [[ -e "$work/$f.fired" ]]; then echo "PASS  $f rule fired"; else echo "FAIL  $f rule did not fire"; fail=1; fi
+  [[ -e "$work/$f.fired" ]] && pass "$f rule fired" || flunk "$f rule did not fire"
 done
-curl -fs http://127.0.0.1:19464/metrics | grep healer_ || true
+
+echo "== cgroup / systemd unit attribution"
+want="/healer-smoke.slice/victim.service victim.service"
+for f in cgroup-exit cgroup-crash; do
+  got=$(cat "$work/$f.out" 2>/dev/null)
+  [[ "$got" == "$want" ]] && pass "$f attributed to $want" || flunk "$f: got '$got', want '$want'"
+done
+
+echo "== TCP retransmits (IPv4 and IPv6)"
+# A dummy interface drops everything it transmits, so connects to the
+# addresses behind it retransmit their SYN until they time out.
+if ip link add hsmoke0 type dummy 2>/dev/null; then
+  ip link set hsmoke0 up
+  ip addr add 10.254.77.1/24 dev hsmoke0
+  ip -6 addr add fd00:77::1/64 dev hsmoke0 nodad
+  conns=()
+  for dst in 10.254.77.2 fd00:77::2; do
+    timeout 6 python3 -c "import socket,sys; socket.create_connection((sys.argv[1], 5432), timeout=6)" "$dst" 2>/dev/null &
+    conns+=($!)
+  done
+  for _ in $(seq 40); do
+    [[ -e "$work/retrans-v4.fired" && -e "$work/retrans-v6.fired" ]] && break
+    sleep 0.25
+  done
+  [[ -e "$work/retrans-v4.fired" ]] && pass "IPv4 retransmit rule fired" || flunk "IPv4 retransmit rule did not fire"
+  [[ -e "$work/retrans-v6.fired" ]] && pass "IPv6 retransmit rule fired" || flunk "IPv6 retransmit rule did not fire"
+  kill "${conns[@]}" 2>/dev/null
+  wait "${conns[@]}" 2>/dev/null
+else
+  skip "retransmits (cannot create a dummy interface on this kernel)"
+fi
+
+echo "== hot reload updates the kernel watch list"
+write_config with-late-rule
+kill -HUP "$agent"
+for _ in $(seq 20); do grep -q '"config reloaded"' "$work/agent.log" && break; sleep 0.1; done
+cp "$(type -P false)" "$work/smoke-late"
+"$work/smoke-late"
+sleep 1
+[[ -e "$work/late.fired" ]] && pass "rule added by SIGHUP fired for a newly watched process" || flunk "reloaded rule did not fire"
+
+echo "== state, incidents and metrics"
+if grep -q '"exit-watch"' "$work/state/healerd.json" 2>/dev/null; then pass "breaker state persisted"; else flunk "state file missing"; fi
+n=$(curl -fs "http://127.0.0.1:19464/incidents" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')
+[[ "${n:-0}" -ge 5 ]] && pass "/incidents lists $n decisions" || flunk "/incidents returned ${n:-nothing}"
+curl -fs http://127.0.0.1:19464/metrics | grep -q '^healer_circuit_open{rule="segv-watch"} 0' && pass "circuit gauge exported" || flunk "circuit gauge missing"
+
+curl -fs http://127.0.0.1:19464/metrics | grep -E '^healer_(events|remediations|config_reloads)' || true
 [[ $fail -eq 0 ]] || { echo "--- agent log"; cat "$work/agent.log"; exit 1; }
+echo "smoke: all checks passed"

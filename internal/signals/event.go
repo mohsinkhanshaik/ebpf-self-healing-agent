@@ -32,6 +32,13 @@ type Event struct {
 	ExitStatus int       `json:"exit_status,omitempty"` // exit status for process_exit
 	Dest       string    `json:"dest,omitempty"`        // ip:port for tcp_retransmit
 	Count      uint64    `json:"count,omitempty"`       // weight; retransmits per poll interval
+
+	// Attribution, filled in when the process can be traced to a cgroup.
+	CgroupID    uint64 `json:"cgroup_id,omitempty"`    // cgroup v2 ID from the kernel
+	Cgroup      string `json:"cgroup,omitempty"`       // cgroup path, e.g. /system.slice/api.service
+	Unit        string `json:"unit,omitempty"`         // systemd unit owning the cgroup, e.g. api.service
+	PodUID      string `json:"pod_uid,omitempty"`      // Kubernetes pod UID
+	ContainerID string `json:"container_id,omitempty"` // container runtime ID
 }
 
 // Failed reports whether a process_exit event was abnormal.

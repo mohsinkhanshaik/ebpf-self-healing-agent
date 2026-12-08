@@ -9,7 +9,7 @@ endif
 BPF_CFLAGS := -O2 -g -Wall -D__TARGET_ARCH_$(TARGET_ARCH) -I/usr/include/$(ARCH)-linux-gnu
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
-.PHONY: all deps generate build test vet demo smoke clean
+.PHONY: all deps generate build test vet check demo smoke clean
 
 all: generate build
 
@@ -31,6 +31,10 @@ test:
 
 vet:
 	go vet ./...
+
+# Validate the example policy.
+check:
+	go run ./cmd/healerd -config examples/healerd.yaml -check
 
 # Replay a recorded incident through the engine. Works on any OS, no root.
 demo:

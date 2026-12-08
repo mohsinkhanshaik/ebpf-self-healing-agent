@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/mohsinkhanshaik/ebpf-self-healing-agent/internal/cgroups"
 	"github.com/mohsinkhanshaik/ebpf-self-healing-agent/internal/signals"
 )
 
@@ -18,10 +19,13 @@ var ErrUnsupported = errors.New("eBPF probes require Linux; use -replay to try t
 type Probe struct{}
 
 // Load always fails on non-Linux systems.
-func Load([]string, *slog.Logger) (*Probe, error) { return nil, ErrUnsupported }
+func Load([]string, *cgroups.Resolver, *slog.Logger) (*Probe, error) { return nil, ErrUnsupported }
 
 // Attached returns nothing.
 func (p *Probe) Attached() []string { return nil }
+
+// SetWatched always fails.
+func (p *Probe) SetWatched([]string) error { return ErrUnsupported }
 
 // Run always fails.
 func (p *Probe) Run(context.Context, chan<- signals.Event, time.Duration) error {
