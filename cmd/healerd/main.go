@@ -91,6 +91,7 @@ func run() int {
 	reg.Describe("healer_build_info", "Build information; always 1.")
 	reg.Set("healer_build_info", 1, "version", version, "goversion", runtime.Version())
 	runner := actions.NewRunner(cfg.NodeName)
+	runner.CgroupRoot = cfg.CgroupRoot
 	stateFile := cfg.StateFile
 	if *replay != "" {
 		stateFile = "" // a replay must never touch the live agent's state

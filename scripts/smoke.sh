@@ -48,6 +48,17 @@ rules:
     signal: crash_signal
     match: { cgroup: "/healer-smoke.slice", unit: "victim.service", signals: [11] }
     action: { type: exec, command: ["sh", "-c", "echo \${CGROUP} \${UNIT} > $work/cgroup-crash.out"] }
+  # OOM kills are attributed in the kernel at the victim's exit, so name,
+  # cgroup and unit are right even though the process is gone at once.
+  - name: oom-attribution
+    signal: oom_kill
+    match: { comm: smoke-oom, unit: oom.service }
+    action: { type: exec, command: ["sh", "-c", "echo \${COMM} \${UNIT} > $work/oom.out"] }
+  - name: oom-raise
+    signal: oom_kill
+    match: { cgroup: "/healer-smoke.slice/oom.service" }
+    cooldown: 1s
+    action: { type: raise_memory, factor: 2, max_memory: 48M }
   - name: retrans-v4
     signal: tcp_retransmit
     match: { dest: "10.254.77.2:5432" }
@@ -103,6 +114,25 @@ for f in cgroup-exit cgroup-crash; do
   got=$(cat "$work/$f.out" 2>/dev/null)
   [[ "$got" == "$want" ]] && pass "$f attributed to $want" || flunk "$f: got '$got', want '$want'"
 done
+
+echo "== OOM kill: attribution and raise_memory"
+if grep -qw memory /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null; then
+  echo +memory >"$cg/cgroup.subtree_control"
+  mkdir -p "$cg/oom.service"
+  echo 32M >"$cg/oom.service/memory.max"
+  echo 0 >"$cg/oom.service/memory.swap.max" 2>/dev/null
+  cp "$(type -P python3)" "$work/smoke-oom"
+  bash -c "echo \$\$ > $cg/oom.service/cgroup.procs && exec $work/smoke-oom -c 'b = bytearray(256 << 20)'" 2>/dev/null
+  # Within 1.5s: the /proc fallback only reports after 2s, so this proves
+  # the kernel-side path.
+  for _ in $(seq 6); do [[ -s "$work/oom.out" ]] && break; sleep 0.25; done
+  got=$(cat "$work/oom.out" 2>/dev/null)
+  [[ "$got" == "smoke-oom oom.service" ]] && pass "OOM kill attributed in the kernel ($got)" || flunk "OOM attribution: got '$got'"
+  lim=$(cat "$cg/oom.service/memory.max")
+  [[ "$lim" == "50331648" ]] && pass "raise_memory: 32M -> 48M cap (memory.max=$lim)" || flunk "raise_memory: memory.max is $lim"
+else
+  skip "OOM kill (memory controller not available)"
+fi
 
 echo "== TCP retransmits (IPv4 and IPv6)"
 # A dummy interface drops everything it transmits, so connects to the

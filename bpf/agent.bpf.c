@@ -2,7 +2,7 @@
 //
 // Kernel-side signal collection for healerd.
 //
-//   tracepoint/oom/mark_victim         -> OOM kills
+//   tracepoint/oom/mark_victim         -> OOM kills (reported at the victim's exit)
 //   tracepoint/signal/signal_generate  -> crash signals (SEGV, ABRT, BUS, FPE, ILL, KILL)
 //   tracepoint/sched/sched_process_exit-> exits of watched processes (filtered in kernel)
 //   kprobe/tcp_retransmit_skb          -> TCP retransmits (IPv4 + IPv6), aggregated per destination
@@ -15,6 +15,13 @@
 // and real crash signals (faults, abort()) are raised by the crashing task
 // itself. User space uses it to attribute the event to a systemd unit,
 // container or Kubernetes pod.
+//
+// OOM kills: mark_victim runs in the task that hit the limit, not the victim,
+// and only carries the victim's PID. Reading the victim's name and cgroup from
+// /proc afterwards races with the kill. So mark_victim only records the PID
+// (and sends EV_OOM_MARK, which user space keeps as a fallback), and the
+// victim's own exit, which runs in its context, sends EV_OOM_KILL with its
+// name and cgroup read in the kernel.
 
 #include <linux/bpf.h>
 #include <linux/ptrace.h>
@@ -30,6 +37,7 @@ enum event_kind {
 	EV_OOM_KILL = 1,
 	EV_CRASH_SIGNAL = 2,
 	EV_PROCESS_EXIT = 3,
+	EV_OOM_MARK = 4,
 };
 
 struct event {
@@ -40,6 +48,8 @@ struct event {
 	__s32 exit_code; // raw task->exit_code for EV_PROCESS_EXIT
 	__u8 comm[TASK_COMM_LEN];
 	__u64 cgroup_id; // cgroup v2 ID of the task, 0 if not known in kernel
+	__u32 tid;       // OOM events: the thread mark_victim named
+	__u32 pad;
 };
 
 struct comm_key {
@@ -71,6 +81,14 @@ struct {
 	__type(value, __u64);
 	__uint(max_entries, 8192);
 } retrans SEC(".maps");
+
+// Threads chosen by the OOM killer that have not exited yet.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__type(key, __u32);
+	__type(value, __u8);
+	__uint(max_entries, 1024);
+} oom_victims SEC(".maps");
 
 // Only used through a ring buffer pointer; this keeps it in BTF for bpf2go.
 const struct event *unused_event __attribute__((unused));
@@ -116,6 +134,8 @@ struct sock {
 
 struct task_struct {
 	int exit_code;
+	char comm[TASK_COMM_LEN];
+	struct task_struct *group_leader;
 } __attribute__((preserve_access_index));
 
 static __always_inline struct event *reserve(__u32 kind)
@@ -129,6 +149,8 @@ static __always_inline struct event *reserve(__u32 kind)
 	e->sig = 0;
 	e->exit_code = 0;
 	e->cgroup_id = 0;
+	e->tid = 0;
+	e->pad = 0;
 	__builtin_memset(e->comm, 0, sizeof(e->comm));
 	return e;
 }
@@ -136,13 +158,39 @@ static __always_inline struct event *reserve(__u32 kind)
 SEC("tracepoint/oom/mark_victim")
 int handle_oom_victim(struct tp_mark_victim *ctx)
 {
-	struct event *e = reserve(EV_OOM_KILL);
+	__u32 pid = ctx->pid;
+	__u8 one = 1;
+
+	bpf_map_update_elem(&oom_victims, &pid, &one, BPF_ANY);
+	struct event *e = reserve(EV_OOM_MARK);
 	if (!e)
 		return 0;
-	e->pid = ctx->pid;
+	e->pid = pid;
+	e->tid = pid;
 	e->sig = 9;
 	bpf_ringbuf_submit(e, 0);
 	return 0;
+}
+
+// Called from the exit of an OOM victim thread: report the kill with the
+// process's name and cgroup, read in its own context.
+static __always_inline void report_oom_exit(__u32 tgid, __u32 tid)
+{
+	struct event *e = reserve(EV_OOM_KILL);
+	if (!e)
+		return;
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	struct task_struct *leader = BPF_CORE_READ(task, group_leader);
+	e->pid = tgid;
+	e->tid = tid;
+	e->sig = 9;
+	e->cgroup_id = bpf_get_current_cgroup_id();
+	// The process name, not the thread's (which may be "C2 CompilerThre").
+	if (leader)
+		BPF_CORE_READ_STR_INTO(&e->comm, leader, comm);
+	else
+		bpf_get_current_comm(e->comm, sizeof(e->comm));
+	bpf_ringbuf_submit(e, 0);
 }
 
 static __always_inline int is_crash_signal(int sig)
@@ -186,6 +234,11 @@ int handle_process_exit(void *ctx)
 	__u32 tgid = id >> 32;
 	__u32 tid = (__u32)id;
 	struct comm_key key = {};
+
+	if (bpf_map_lookup_elem(&oom_victims, &tid)) {
+		bpf_map_delete_elem(&oom_victims, &tid);
+		report_oom_exit(tgid, tid);
+	}
 
 	if (tgid != tid)
 		return 0; // a thread, not the whole process
