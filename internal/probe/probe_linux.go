@@ -37,7 +37,12 @@ type Probe struct {
 	attached []string
 	log      *slog.Logger
 	cgroups  *cgroups.Resolver
+	oom      *oomTracker
 }
+
+// oomGrace is how long an OOM mark waits for the victim's exit before it is
+// reported from what /proc showed at mark time.
+const oomGrace = 2 * time.Second
 
 // Load loads the programs, configures watched process names and attaches
 // every hook the kernel supports. It fails only if nothing could attach.
@@ -46,7 +51,7 @@ func Load(watchComms []string, res *cgroups.Resolver, log *slog.Logger) (*Probe,
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("remove memlock rlimit: %w", err)
 	}
-	p := &Probe{log: log, cgroups: res}
+	p := &Probe{log: log, cgroups: res, oom: newOOMTracker(oomGrace)}
 	if err := loadAgentObjects(&p.objs, nil); err != nil {
 		var ve *ebpf.VerifierError
 		if errors.As(err, &ve) {
@@ -153,6 +158,7 @@ func (p *Probe) Run(ctx context.Context, out chan<- signals.Event, pollEvery tim
 		p.rd.Close()
 	}()
 	go p.pollRetransmits(ctx, out, pollEvery)
+	go p.flushOOM(ctx, out)
 
 	var raw agentEvent
 	for {
@@ -187,10 +193,21 @@ func (p *Probe) decode(raw agentEvent) (signals.Event, bool) {
 	}
 	switch raw.Kind {
 	case 1:
+		// Sent from the victim's exit, with its name and cgroup.
 		ev.Kind = signals.OOMKill
 		ev.Signal = int(raw.Sig)
-		// The tracepoint only carries the victim's PID; it is still alive here.
+		p.oom.exited(raw.Tid)
+	case 4:
+		// mark_victim: the victim is chosen but its exit is still to come.
+		// Keep a fallback from /proc (the process is usually still there)
+		// in case the exit is never reported.
+		ev.Kind = signals.OOMKill
+		ev.Signal = int(raw.Sig)
 		ev.Comm = procComm(raw.Pid)
+		info := p.cgroups.Lookup(0, ev.PID)
+		ev.Cgroup, ev.Unit, ev.PodUID, ev.ContainerID = info.Path, info.Unit, info.PodUID, info.ContainerID
+		p.oom.mark(raw.Tid, ev, time.Now())
+		return ev, false
 	case 2:
 		ev.Kind = signals.CrashSignal
 		ev.Signal = int(raw.Sig)
@@ -201,12 +218,33 @@ func (p *Probe) decode(raw agentEvent) (signals.Event, bool) {
 	default:
 		return ev, false
 	}
-	// Exits and self-inflicted crash signals carry the cgroup ID read in the
-	// victim's own context. Otherwise (OOM kills, signals sent by another
+	// Exits, OOM kills and self-inflicted crash signals carry the cgroup ID
+	// read in the victim's own context. Otherwise (signals sent by another
 	// process) the cgroup comes from /proc while the process is still there.
 	info := p.cgroups.Lookup(ev.CgroupID, ev.PID)
 	ev.Cgroup, ev.Unit, ev.PodUID, ev.ContainerID = info.Path, info.Unit, info.PodUID, info.ContainerID
 	return ev, true
+}
+
+// flushOOM reports OOM marks whose exit never arrived.
+func (p *Probe) flushOOM(ctx context.Context, out chan<- signals.Event) {
+	t := time.NewTicker(oomGrace / 4)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			for _, ev := range p.oom.expired(now) {
+				p.log.Debug("OOM victim exit not seen; reporting from /proc", "pid", ev.PID, "comm", ev.Comm)
+				select {
+				case out <- ev:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}
 }
 
 func (p *Probe) pollRetransmits(ctx context.Context, out chan<- signals.Event, every time.Duration) {

@@ -52,6 +52,15 @@ rules:
     action: { type: restart_systemd, unit: "${UNIT}" }
     escalate: { webhook: "https://hooks.slack.com/services/REPLACE/ME" }
 
+  # A batch worker that outgrew its limit: 50% more memory per OOM kill, up
+  # to 4G. At the cap the action fails, so the breaker trips and escalates.
+  - name: worker-oom-grow
+    signal: oom_kill
+    match: { unit: "batch-worker.service" }
+    cooldown: 1m
+    action: { type: raise_memory, factor: 1.5, max_memory: 4G }
+    escalate: { webhook: "https://hooks.slack.com/services/REPLACE/ME" }
+
   # On Kubernetes: a pod whose containers keep getting OOM-killed is deleted so
   # its controller reschedules it, instead of crash-looping in place.
   - name: pod-oom-reschedule

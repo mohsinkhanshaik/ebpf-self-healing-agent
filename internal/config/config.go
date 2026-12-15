@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,7 +26,11 @@ const (
 	ActionWebhook        = "webhook"
 	ActionCordonNode     = "cordon_node"
 	ActionDeletePod      = "delete_pod"
+	ActionRaiseMemory    = "raise_memory"
 )
+
+// DefaultMemoryFactor is how much raise_memory multiplies memory.max by.
+const DefaultMemoryFactor = 1.5
 
 // Config is the whole policy file.
 type Config struct {
@@ -84,6 +90,45 @@ type Action struct {
 	Command []string `yaml:"command"`
 	URL     string   `yaml:"url"`
 	Signal  int      `yaml:"signal"`
+	// raise_memory: multiply the cgroup's memory.max by Factor (default
+	// 1.5), never above MaxMemory ("2G", "512M", bytes).
+	Factor    float64 `yaml:"factor"`
+	MaxMemory string  `yaml:"max_memory"`
+}
+
+// MaxMemoryBytes is the parsed raise_memory ceiling.
+func (a Action) MaxMemoryBytes() (uint64, error) { return ParseBytes(a.MaxMemory) }
+
+// ParseBytes parses a size such as "512M", "1.5G", "64Ki" or "1048576".
+// Suffixes are binary (K = 1024), as in cgroup and systemd settings.
+func ParseBytes(s string) (uint64, error) {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return 0, errors.New("empty size")
+	}
+	mult := 1.0
+	up := strings.ToUpper(t)
+	for _, suf := range []struct {
+		s string
+		m float64
+	}{{"TI", 1 << 40}, {"GI", 1 << 30}, {"MI", 1 << 20}, {"KI", 1 << 10},
+		{"TB", 1 << 40}, {"GB", 1 << 30}, {"MB", 1 << 20}, {"KB", 1 << 10},
+		{"T", 1 << 40}, {"G", 1 << 30}, {"M", 1 << 20}, {"K", 1 << 10}, {"B", 1}} {
+		if strings.HasSuffix(up, suf.s) {
+			mult = suf.m
+			t = strings.TrimSpace(t[:len(t)-len(suf.s)])
+			break
+		}
+	}
+	n, err := strconv.ParseFloat(t, 64)
+	if err != nil || n <= 0 || math.IsInf(n, 0) || math.IsNaN(n) {
+		return 0, fmt.Errorf("invalid size %q", s)
+	}
+	v := n * mult
+	if v >= math.MaxInt64 {
+		return 0, fmt.Errorf("size %q is too large", s)
+	}
+	return uint64(v), nil
 }
 
 // Verify checks that the remediation worked.
@@ -165,6 +210,9 @@ func (c *Config) applyDefaults() {
 		}
 		if r.Action.Type == ActionKillProcess && r.Action.Signal == 0 {
 			r.Action.Signal = 9
+		}
+		if r.Action.Type == ActionRaiseMemory && r.Action.Factor == 0 {
+			r.Action.Factor = DefaultMemoryFactor
 		}
 		if v := r.Verify; v != nil {
 			if v.Timeout == 0 {
@@ -254,6 +302,18 @@ func (c *Config) Validate() error {
 		case ActionDeletePod:
 			if r.Signal == signals.TCPRetransmit {
 				bad("delete_pod needs a pod, which tcp_retransmit events do not carry")
+			}
+		case ActionRaiseMemory:
+			if r.Signal == signals.TCPRetransmit {
+				bad("raise_memory needs a cgroup, which tcp_retransmit events do not carry")
+			}
+			if r.Action.MaxMemory == "" {
+				bad("raise_memory needs action.max_memory, the most it may raise the limit to")
+			} else if _, err := r.Action.MaxMemoryBytes(); err != nil {
+				bad("action.max_memory: %v", err)
+			}
+			if r.Action.Factor <= 1 || r.Action.Factor > 10 {
+				bad("action.factor must be above 1 and at most 10, got %g", r.Action.Factor)
 			}
 		default:
 			bad("unknown action.type %q", r.Action.Type)

@@ -48,7 +48,7 @@ flowchart LR
 
 | Signal | Hook | Notes |
 |---|---|---|
-| `oom_kill` | `tracepoint/oom/mark_victim` | Victim PID; user space reads its name and cgroup before it is reaped. |
+| `oom_kill` | `tracepoint/oom/mark_victim` + `sched_process_exit` | `mark_victim` runs in the task that hit the limit and only names the victim, so the kernel remembers the victim's thread ID and reports the kill **from the victim's own exit**, with its process name (the thread-group leader's, via CO-RE) and **cgroup ID read in the kernel**. Nothing races the reap. If the exit is never seen, the kill is still reported after 2 s with what `/proc` showed at mark time. |
 | `crash_signal` | `tracepoint/signal/signal_generate` | Filtered **in the kernel** to SIGSEGV/ABRT/BUS/FPE/ILL/KILL, so SIGCHLD noise never reaches user space. Self-inflicted crashes (faults, `abort()`) record the victim's **cgroup ID in the kernel**. |
 | `process_exit` | `tracepoint/sched/sched_process_exit` | Filtered in the kernel against a hash map of watched process names, whole processes only (no threads). Reads `task->exit_code` with **CO-RE** and the exiting task's cgroup ID. The watch map is updated live on reload. |
 | `tcp_retransmit` | `kprobe/tcp_retransmit_skb` | **IPv4 and IPv6.** High volume, so it is **aggregated in an LRU hash** per destination. User space polls deltas instead of taking one event per packet. Reads `struct sock` fields with **CO-RE**, so one binary runs across kernel versions. IPv4-mapped addresses on dual-stack sockets are reported as IPv4. |
@@ -116,11 +116,19 @@ rules:
     threshold: 3
     window: 10m
     action: { type: delete_pod }
+
+  # A worker that outgrew its limit: give it 50% more memory per OOM, up to
+  # 4G. At the cap the action fails, the breaker trips and a human is paged.
+  - name: worker-oom-grow
+    signal: oom_kill
+    match: { unit: "worker@*.service" }
+    action: { type: raise_memory, factor: 1.5, max_memory: 4G }
+    escalate: { webhook: "https://hooks.slack.com/services/..." }
 ```
 
 See [`examples/healerd.yaml`](examples/healerd.yaml) for all options. Unknown fields are rejected, so a typo like `treshold` fails at startup instead of being silently ignored.
 
-**Actions:** `restart_systemd`, `kill_process`, `exec`, `webhook`, `cordon_node`, `delete_pod`. Templates: `${PID}`, `${COMM}`, `${DEST}`, `${SIGNAL}`, `${NODE}`, `${RULE}`, `${CGROUP}`, `${UNIT}`, `${POD_UID}`, `${CONTAINER_ID}`.
+**Actions:** `restart_systemd`, `kill_process`, `exec`, `webhook`, `cordon_node`, `delete_pod`, `raise_memory` (multiplies the event cgroup's `memory.max` by `factor`, default 1.5, never above `max_memory`; refuses cgroups with no limit). Templates: `${PID}`, `${COMM}`, `${DEST}`, `${SIGNAL}`, `${NODE}`, `${RULE}`, `${CGROUP}`, `${UNIT}`, `${POD_UID}`, `${CONTAINER_ID}`.
 
 **Global options:** `state_file`, `cgroup_root` (or `$HEALERD_CGROUP_ROOT`), `api_token_file` (or `$HEALERD_API_TOKEN`), `history_size`, `retransmit_poll_interval`, `metrics_addr`, `node_name`, `dry_run`.
 
@@ -180,9 +188,10 @@ curl -X POST -H "Authorization: Bearer $TOKEN" localhost:9464/rules/api-oom-rest
 
 ## Testing
 
-- `make test` (with `-race`): the engine (thresholds, windows, weighted retransmit counts, cooldown, budget, failure breaker, verify failures, reset, dry-run, matching, cgroup/unit matching, state persistence across restarts, corrupt state, reload semantics, incident history), cgroup attribution (unit/pod/container parsing, globbing, ID resolution), config validation, actions (templating, `delete_pod`, unit guard, verify and escalation retries), metrics (counters and gauges) and the HTTP API (auth, reset, reload, incidents).
+- `make test` (with `-race`): the engine (thresholds, windows, weighted retransmit counts, cooldown, budget, failure breaker, verify failures, reset, dry-run, matching, cgroup/unit matching, state persistence across restarts, corrupt state, reload semantics, incident history), cgroup attribution (unit/pod/container parsing, globbing, ID resolution), config validation, actions (templating, `delete_pod`, `raise_memory` growth, cap and path containment, unit guard, verify and escalation retries), OOM mark/exit pairing and its fallback, size parsing, metrics (counters and gauges) and the HTTP API (auth, reset, reload, incidents).
 - `make smoke` (CI, root), against the real kernel:
   - a process in a temporary cgroup is sent SIGSEGV: `crash_signal` and `process_exit` rules fire, and both events are attributed to the right cgroup and unit;
+  - a process in a 32M cgroup allocates 256M and is OOM-killed: the `oom_kill` event carries its name and unit within 1.5 s (so from the kernel path, not the fallback), and `raise_memory` lifts the limit to its 48M cap;
   - SYNs to IPv4 and IPv6 addresses behind a `dummy` interface (which drops everything) are retransmitted, and both retransmit rules fire;
   - `SIGHUP` adds a rule for a new process name, and the kernel watch list picks it up;
   - the state file, `/incidents` and the circuit gauge are checked.
@@ -202,7 +211,8 @@ cmd/healerd            agent binary, HTTP API, reload, replay mode
 
 ## Limitations and roadmap
 
-- `oom_kill` process names and cgroups, and those of signals sent by *another* process (`kill -9`), are read from `/proc`, which can lose a race with a very fast reap.
+- For signals sent by *another* process (`kill -9`), the victim's cgroup is read from `/proc`, which can lose a race with a very fast reap. (OOM kills no longer have this problem.)
+- `raise_memory` writes `memory.max` directly. systemd re-applies a unit's `MemoryMax=` on `daemon-reload` or a restart of the unit, and on Kubernetes the kubelet owns container limits, so there prefer `delete_pod` or a VPA.
 - `delete_pod` lists the node's pods with `kubectl`; it needs `list` and `delete` on pods (included in the DaemonSet RBAC).
 - [x] IPv6 retransmit tracking
 - [x] Per-cgroup / per-pod attribution (cgroup ID in events)

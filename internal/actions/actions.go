@@ -24,6 +24,8 @@ import (
 type Runner struct {
 	NodeName string
 	HTTP     *http.Client
+	// CgroupRoot is the cgroup v2 mount raise_memory writes to.
+	CgroupRoot string
 
 	// EscalateAttempts is how many times an escalation webhook is tried
 	// before giving up; EscalateBackoff is the first retry delay (doubling).
@@ -100,6 +102,8 @@ func (r *Runner) Execute(ctx context.Context, rule config.Rule, ev signals.Event
 		return r.run(ctx, "kubectl", "cordon", r.NodeName)
 	case config.ActionDeletePod:
 		return r.deletePod(ctx, ev)
+	case config.ActionRaiseMemory:
+		return r.raiseMemory(a, ev)
 	case config.ActionWebhook:
 		return r.post(ctx, r.expand(a.URL, rule, ev), r.payload(rule, ev, "remediation", ""))
 	}

@@ -171,3 +171,49 @@ func TestAPIToken(t *testing.T) {
 		t.Fatal("empty token file should be an error")
 	}
 }
+
+func TestParseBytes(t *testing.T) {
+	for in, want := range map[string]uint64{
+		"1048576": 1 << 20, "512M": 512 << 20, "512Mi": 512 << 20, "2G": 2 << 30,
+		"1.5G": 3 << 29, "64k": 64 << 10, "1GB": 1 << 30, " 3 M ": 3 << 20, "100B": 100,
+	} {
+		got, err := ParseBytes(in)
+		if err != nil || got != want {
+			t.Errorf("ParseBytes(%q) = %d, %v; want %d", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "M", "-1G", "0", "abc", "1X", "1e30T", "NaN"} {
+		if _, err := ParseBytes(in); err == nil {
+			t.Errorf("ParseBytes(%q) accepted", in)
+		}
+	}
+}
+
+func TestRaiseMemoryValidation(t *testing.T) {
+	ok := `rules:
+  - name: grow
+    signal: oom_kill
+    match: { unit: "api.service" }
+    action: { type: raise_memory, max_memory: 2G }
+`
+	c, err := Parse([]byte(ok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Rules[0].Action.Factor != DefaultMemoryFactor {
+		t.Errorf("factor default = %g", c.Rules[0].Action.Factor)
+	}
+
+	for name, rule := range map[string]string{
+		"no max":     `{ signal: oom_kill, action: { type: raise_memory } }`,
+		"bad max":    `{ signal: oom_kill, action: { type: raise_memory, max_memory: lots } }`,
+		"factor<=1":  `{ signal: oom_kill, action: { type: raise_memory, max_memory: 1G, factor: 0.5 } }`,
+		"factor>10":  `{ signal: oom_kill, action: { type: raise_memory, max_memory: 1G, factor: 11 } }`,
+		"retransmit": `{ signal: tcp_retransmit, action: { type: raise_memory, max_memory: 1G } }`,
+	} {
+		y := "rules:\n  - " + strings.Replace(rule, "{ ", "{ name: r, ", 1) + "\n"
+		if _, err := Parse([]byte(y)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
