@@ -109,3 +109,49 @@ func TestResolver(t *testing.T) {
 		t.Fatalf("nil resolver = %+v", got)
 	}
 }
+
+func TestSystemUnit(t *testing.T) {
+	for path, want := range map[string]string{
+		"/system.slice/api.service":                                                           "api.service",
+		"/system.slice/system-worker.slice/worker@1.service":                                  "worker@1.service",
+		"/system.slice/api.service/sub/evil.service":                                          "api.service",
+		"/user.slice/user-1000.slice/user@1000.service/app.slice/sshd.service":                "user@1000.service",
+		"/user.slice/user-1000.slice/session-3.scope/sshd.service":                            "session-3.scope",
+		"/docker/0123456789abcdef/system.slice/sshd.service":                                  "",
+		"/kubepods.slice/kubepods-podx.slice/cri-containerd-abc.scope/system.slice/x.service": "cri-containerd-abc.scope",
+		"/": "", "": "", "/system.slice": "",
+	} {
+		if got := SystemUnit(path); got != want {
+			t.Errorf("SystemUnit(%q) = %q, want %q", path, got, want)
+		}
+	}
+}
+
+func TestLearnedCgroupsOutliveTheirDirectory(t *testing.T) {
+	r := NewResolver(t.TempDir())
+	r.Learn(77, "/system.slice/gone.service") // never exists on disk
+	if got := r.Lookup(77, 0); got.Unit != "gone.service" {
+		t.Fatalf("lookup = %+v", got)
+	}
+	for i := uint64(1000); i < 1000+2*maxLearned; i++ {
+		r.Learn(i, "/x")
+	}
+	if len(r.learned) > maxLearned {
+		t.Fatalf("%d cgroups remembered", len(r.learned))
+	}
+	(*Resolver)(nil).Learn(1, "/x")
+	(*Resolver)(nil).Refresh()
+}
+
+func FuzzDescribe(f *testing.F) {
+	f.Add("/system.slice/api.service")
+	f.Add("//../\x00")
+	f.Fuzz(func(t *testing.T, s string) {
+		Describe(s)
+		SystemUnit(s)
+		ParseProcCgroup([]byte(s))
+		if ValidPattern(s) {
+			Match(s, s)
+		}
+	})
+}

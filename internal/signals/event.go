@@ -7,8 +7,12 @@ import "time"
 type Kind string
 
 const (
-	OOMKill       Kind = "oom_kill"
-	CrashSignal   Kind = "crash_signal"
+	OOMKill Kind = "oom_kill"
+	// CrashSignal is a fatal-type signal being sent, whether or not the
+	// target handles it (JVMs and Go handle SIGSEGV in normal operation).
+	CrashSignal Kind = "crash_signal"
+	// ProcessCrash is a process that actually died from a fault signal.
+	ProcessCrash  Kind = "process_crash"
 	ProcessExit   Kind = "process_exit"
 	TCPRetransmit Kind = "tcp_retransmit"
 )
@@ -16,7 +20,7 @@ const (
 // Valid reports whether k is a known signal kind.
 func (k Kind) Valid() bool {
 	switch k {
-	case OOMKill, CrashSignal, ProcessExit, TCPRetransmit:
+	case OOMKill, CrashSignal, ProcessCrash, ProcessExit, TCPRetransmit:
 		return true
 	}
 	return false

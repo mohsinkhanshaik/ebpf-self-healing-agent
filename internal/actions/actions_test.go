@@ -17,7 +17,7 @@ import (
 func recordingRunner() (*Runner, *[]string) {
 	var got []string
 	r := NewRunner("node-7")
-	r.run = func(_ context.Context, name string, args ...string) error {
+	r.run = func(_ context.Context, _ []string, name string, args ...string) error {
 		got = append(got, name+" "+strings.Join(args, " "))
 		return nil
 	}

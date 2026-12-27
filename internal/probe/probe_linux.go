@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -33,7 +34,7 @@ import (
 type Probe struct {
 	objs     agentObjects
 	links    []link.Link
-	rd       *ringbuf.Reader
+	readers  []*ringbuf.Reader // events, signal events
 	attached []string
 	log      *slog.Logger
 	cgroups  *cgroups.Resolver
@@ -75,6 +76,10 @@ func Load(watchComms []string, res *cgroups.Resolver, log *slog.Logger) (*Probe,
 		attach func() (link.Link, error)
 	}
 	hooks := []hook{
+		// First, so cgroups created from here on are known by name.
+		{"tracepoint/cgroup/cgroup_mkdir", func() (link.Link, error) {
+			return link.Tracepoint("cgroup", "cgroup_mkdir", p.objs.HandleCgroupMkdir, nil)
+		}},
 		{"tracepoint/oom/mark_victim", func() (link.Link, error) {
 			return link.Tracepoint("oom", "mark_victim", p.objs.HandleOomVictim, nil)
 		}},
@@ -97,17 +102,41 @@ func Load(watchComms []string, res *cgroups.Resolver, log *slog.Logger) (*Probe,
 		p.links = append(p.links, l)
 		p.attached = append(p.attached, h.name)
 	}
-	if len(p.links) == 0 {
+	// cgroup_mkdir only names cgroups; it is not a signal by itself.
+	signalHooks := len(p.links)
+	for _, name := range p.attached {
+		if name == "tracepoint/cgroup/cgroup_mkdir" {
+			signalHooks--
+		}
+	}
+	if signalHooks == 0 {
 		return nil, errors.New("no eBPF hooks could be attached")
 	}
 
-	rd, err := ringbuf.NewReader(p.objs.Events)
-	if err != nil {
-		return nil, fmt.Errorf("open ring buffer: %w", err)
+	for _, m := range []*ebpf.Map{p.objs.Events, p.objs.SignalEvents} {
+		rd, err := ringbuf.NewReader(m)
+		if err != nil {
+			return nil, fmt.Errorf("open ring buffer: %w", err)
+		}
+		p.readers = append(p.readers, rd)
 	}
-	p.rd = rd
+	res.Refresh() // cgroups that existed before the hook was attached
 	ok = true
 	return p, nil
+}
+
+// Dropped is how many kernel events were lost because the ring buffer was
+// full, since the agent started.
+func (p *Probe) Dropped() (uint64, error) {
+	var perCPU []uint64
+	if err := p.objs.Dropped.Lookup(uint32(0), &perCPU); err != nil {
+		return 0, err
+	}
+	var n uint64
+	for _, v := range perCPU {
+		n += v
+	}
+	return n, nil
 }
 
 // Attached lists the hooks that are live.
@@ -155,21 +184,41 @@ func (p *Probe) SetWatched(comms []string) error {
 func (p *Probe) Run(ctx context.Context, out chan<- signals.Event, pollEvery time.Duration) error {
 	go func() {
 		<-ctx.Done()
-		p.rd.Close()
+		for _, rd := range p.readers {
+			rd.Close()
+		}
 	}()
 	go p.pollRetransmits(ctx, out, pollEvery)
 	go p.flushOOM(ctx, out)
 
-	var raw agentEvent
+	errs := make(chan error, len(p.readers))
+	for _, rd := range p.readers {
+		go func(rd *ringbuf.Reader) { errs <- p.read(ctx, rd, out) }(rd)
+	}
+	for range p.readers {
+		if err := <-errs; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Probe) read(ctx context.Context, rd *ringbuf.Reader, out chan<- signals.Event) error {
+	var rec ringbuf.Record
 	for {
-		rec, err := p.rd.Read()
+		err := rd.ReadInto(&rec)
 		if errors.Is(err, ringbuf.ErrClosed) {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("read ring buffer: %w", err)
 		}
-		if err := binary.Read(bytes.NewReader(rec.RawSample), binary.NativeEndian, &raw); err != nil {
+		if id, path, ok := decodeCgroup(rec.RawSample); ok {
+			p.cgroups.Learn(id, path)
+			continue
+		}
+		raw, ok := decodeRecord(rec.RawSample)
+		if !ok {
 			continue
 		}
 		ev, ok := p.decode(raw)
@@ -184,6 +233,42 @@ func (p *Probe) Run(ctx context.Context, out chan<- signals.Event, pollEvery tim
 	}
 }
 
+// Record kinds, enum event_kind in agent.bpf.c.
+const (
+	recOOMKill      = 1
+	recCrashSignal  = 2
+	recProcessExit  = 3
+	recOOMMark      = 4
+	recCgroupNew    = 5
+	recProcessCrash = 6
+)
+
+// decodeRecord reads a struct event. It is on the hot path of a signal
+// flood, so it does not go through reflection.
+func decodeRecord(b []byte) (agentEvent, bool) {
+	var e agentEvent
+	if len(b) < int(unsafe.Sizeof(e)) {
+		return e, false
+	}
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(&e)), unsafe.Sizeof(e)), b)
+	return e, true
+}
+
+// decodeCgroup reads a struct cgroup_event, if b is one.
+func decodeCgroup(b []byte) (uint64, string, bool) {
+	var e agentCgroupEvent
+	pathOff := int(unsafe.Offsetof(e.Path))
+	if len(b) < pathOff || binary.NativeEndian.Uint32(b[unsafe.Offsetof(e.Kind):]) != recCgroupNew {
+		return 0, "", false
+	}
+	id := binary.NativeEndian.Uint64(b[unsafe.Offsetof(e.CgroupId):])
+	n := int(binary.NativeEndian.Uint32(b[unsafe.Offsetof(e.Len):]))
+	if n <= 1 || n >= len(e.Path) || pathOff+n > len(b) {
+		return id, "", true // empty, or cut off: fall back to scanning
+	}
+	return id, string(b[pathOff : pathOff+n-1]), true
+}
+
 func (p *Probe) decode(raw agentEvent) (signals.Event, bool) {
 	ev := signals.Event{
 		Time:     time.Now(),
@@ -192,12 +277,12 @@ func (p *Probe) decode(raw agentEvent) (signals.Event, bool) {
 		CgroupID: raw.CgroupId,
 	}
 	switch raw.Kind {
-	case 1:
+	case recOOMKill:
 		// Sent from the victim's exit, with its name and cgroup.
 		ev.Kind = signals.OOMKill
 		ev.Signal = int(raw.Sig)
 		p.oom.exited(raw.Tid)
-	case 4:
+	case recOOMMark:
 		// mark_victim: the victim is chosen but its exit is still to come.
 		// Keep a fallback from /proc (the process is usually still there)
 		// in case the exit is never reported.
@@ -208,10 +293,13 @@ func (p *Probe) decode(raw agentEvent) (signals.Event, bool) {
 		ev.Cgroup, ev.Unit, ev.PodUID, ev.ContainerID = info.Path, info.Unit, info.PodUID, info.ContainerID
 		p.oom.mark(raw.Tid, ev, time.Now())
 		return ev, false
-	case 2:
+	case recCrashSignal:
 		ev.Kind = signals.CrashSignal
 		ev.Signal = int(raw.Sig)
-	case 3:
+	case recProcessCrash:
+		ev.Kind = signals.ProcessCrash
+		ev.Signal = int(raw.Sig)
+	case recProcessExit:
 		ev.Kind = signals.ProcessExit
 		ev.Signal = int(raw.ExitCode & 0x7f)
 		ev.ExitStatus = int((raw.ExitCode >> 8) & 0xff)
@@ -329,8 +417,8 @@ func cString(b []byte) string {
 // Close detaches everything and frees kernel resources.
 func (p *Probe) Close() error {
 	var errs []error
-	if p.rd != nil {
-		errs = append(errs, p.rd.Close())
+	for _, rd := range p.readers {
+		errs = append(errs, rd.Close())
 	}
 	for _, l := range p.links {
 		errs = append(errs, l.Close())

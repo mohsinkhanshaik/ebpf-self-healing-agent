@@ -50,12 +50,13 @@ flowchart LR
 |---|---|---|
 | `oom_kill` | `tracepoint/oom/mark_victim` + `sched_process_exit` | `mark_victim` runs in the task that hit the limit and only names the victim, so the kernel remembers the victim's thread ID and reports the kill **from the victim's own exit**, with its process name (the thread-group leader's, via CO-RE) and **cgroup ID read in the kernel**. Nothing races the reap. If the exit is never seen, the kill is still reported after 2 s with what `/proc` showed at mark time. |
 | `crash_signal` | `tracepoint/signal/signal_generate` | Filtered **in the kernel** to SIGSEGV/ABRT/BUS/FPE/ILL/KILL, so SIGCHLD noise never reaches user space. Self-inflicted crashes (faults, `abort()`) record the victim's **cgroup ID in the kernel**. |
+| `process_crash` | `tracepoint/sched/sched_process_exit` | A process that **actually died** from SIGSEGV/ABRT/BUS/FPE/ILL/TRAP/SYS, any process, reported once, whichever thread faulted. `crash_signal` fires when such a signal is *sent*, which JVMs, Go and others handle in normal operation, so prefer `process_crash` for "it crashed" rules. |
 | `process_exit` | `tracepoint/sched/sched_process_exit` | Filtered in the kernel against a hash map of watched process names, whole processes only (no threads). Reads `task->exit_code` with **CO-RE** and the exiting task's cgroup ID. The watch map is updated live on reload. |
 | `tcp_retransmit` | `kprobe/tcp_retransmit_skb` | **IPv4 and IPv6.** High volume, so it is **aggregated in an LRU hash** per destination. User space polls deltas instead of taking one event per packet. Reads `struct sock` fields with **CO-RE**, so one binary runs across kernel versions. IPv4-mapped addresses on dual-stack sockets are reported as IPv4. |
 
 ### Attribution (`internal/cgroups`)
 
-Kernel cgroup IDs are mapped to cgroup v2 paths (the ID is the cgroup directory's inode), falling back to `/proc/<pid>/cgroup`. From the path the agent derives:
+Kernel cgroup IDs are mapped to cgroup v2 paths. A service that crashes right after it starts lives in a cgroup systemd creates for that start and deletes moments after the crash, so the agent learns names from `tracepoint/cgroup/cgroup_mkdir`, **before** anything can run in the cgroup, and remembers them after it is gone. Cgroups that existed before the agent are found by scanning; `/proc/<pid>/cgroup` is the last resort. From the path the agent derives:
 
 | Field | Example | Use it in |
 |---|---|---|
@@ -63,6 +64,8 @@ Kernel cgroup IDs are mapped to cgroup v2 paths (the ID is the cgroup directory'
 | `unit` | `api.service` | `match.unit` (exact or glob), `${UNIT}` |
 | `pod_uid` | `0b6e5c1a-2f3d-...` | `delete_pod`, `${POD_UID}` (systemd and cgroupfs drivers) |
 | `container_id` | `4f1c2e0e...` | `${CONTAINER_ID}` (containerd, CRI-O, Docker, Podman) |
+
+Crash signals travel in their own ring buffer: any user can send themselves signals in a loop, and that must not crowd out OOM kills and real crashes. Events lost to a full buffer are counted in `healer_events_dropped_total`.
 
 Hooks attach independently. If a kernel lacks one, the agent logs it and runs with the rest.
 
@@ -73,14 +76,28 @@ Hooks attach independently. If a kernel lacks one, the agent logs it and runs wi
 | Threshold over a sliding window | Reacting to a single blip |
 | Cooldown | Restart storms while a service is still starting |
 | Hourly budget (`max_per_hour`) | Endless restarts that hide a real bug. Exhausting it **opens the circuit and escalates**. |
+| Isolation (`per: unit`, `cgroup`, `pod`, `container`, `comm`, `dest`) | One broken service opening the breaker, or using up the budget, for every service a rule covers. Window, cooldown, budget and breaker are then kept per target. |
+| Agent-wide budget (`max_actions_per_hour`) | A policy that misfires across many rules or targets at once |
 | Consecutive-failure breaker | Retrying an action that doesn't work. A failed health check counts as a failure. |
 | One in-flight action per rule | Two remediations racing each other |
+| Clean shutdown (`shutdown_grace`, default 25s) | Stopping the agent half way through a restart. Running remediations finish; one that has to be cut short does not count as a failure. |
+| Command timeout (`action.timeout`, default 30s) | A hung command, or a daemon it left behind, blocking its rule for good. The whole process group is killed. |
 | Dry-run | Try new policies in production safely. Dry-run decisions are never persisted. |
 | Manual reset | `POST /rules/{name}/reset`: a human closes the circuit after fixing the root cause |
 | Persisted state (`state_file`) | Restarting the agent to "clear" an open circuit. State is written atomically after every change. |
 | Safe reload | `SIGHUP` / `POST /reload` swaps rules; rules keep their breaker state by name, and an invalid file is rejected while the old policy keeps running. |
 | API token (`api_token_file`) | Anyone who can reach the port resetting breakers. Bearer token, constant-time compare. |
-| `restart_systemd` guard | Running `systemctl restart ""` when a `${UNIT}` template resolves to nothing. |
+| `restart_systemd` guard | Running `systemctl restart ""`, or `"*"`, when a template resolves to that; and restarting the host's `sshd.service` because a user or container has a cgroup of that name |
+| `kill_process` guard | Killing whoever got the PID next. The process is pinned with a pidfd and its name checked first. |
+
+### Names are untrusted
+
+Any user can name a process `$(reboot)` and crash it, and healerd runs as root. So values that end up in something that is parsed again are made safe for it:
+
+- In commands that involve an interpreter (`sh -c`, `python -c`, `ssh`, `awk`...), `${COMM}`, `${UNIT}` and `${CGROUP}` have everything but plain word characters replaced by `_`.
+- In URLs they are percent-encoded.
+- Commands without an interpreter get them as they are, as single arguments.
+- Every command also gets the raw values as `HEALERD_COMM`, `HEALERD_UNIT`, `HEALERD_CGROUP`, `HEALERD_PID`, `HEALERD_SIGNAL`, `HEALERD_DEST`, `HEALERD_NODE`, `HEALERD_RULE`, `HEALERD_POD_UID` and `HEALERD_CONTAINER_ID`. Quote them: `"$HEALERD_COMM"`.
 
 ## Policy example
 
@@ -102,10 +119,12 @@ rules:
     window: 30s
     action: { type: cordon_node }
 
-  # One rule for every service: restart whichever unit segfaulted.
+  # One rule for every service: restart whichever unit segfaulted. Each unit
+  # has its own cooldown, budget and breaker.
   - name: any-service-segfault
-    signal: crash_signal
+    signal: process_crash
     match: { cgroup: "/system.slice/*.service", signals: [11] }
+    per: unit
     max_per_hour: 2
     action: { type: restart_systemd, unit: "${UNIT}" }
 
@@ -130,7 +149,7 @@ See [`examples/healerd.yaml`](examples/healerd.yaml) for all options. Unknown fi
 
 **Actions:** `restart_systemd`, `kill_process`, `exec`, `webhook`, `cordon_node`, `delete_pod`, `raise_memory` (multiplies the event cgroup's `memory.max` by `factor`, default 1.5, never above `max_memory`; refuses cgroups with no limit). Templates: `${PID}`, `${COMM}`, `${DEST}`, `${SIGNAL}`, `${NODE}`, `${RULE}`, `${CGROUP}`, `${UNIT}`, `${POD_UID}`, `${CONTAINER_ID}`.
 
-**Global options:** `state_file`, `cgroup_root` (or `$HEALERD_CGROUP_ROOT`), `api_token_file` (or `$HEALERD_API_TOKEN`), `history_size`, `retransmit_poll_interval`, `metrics_addr`, `node_name`, `dry_run`.
+**Global options:** `state_file`, `cgroup_root` (or `$HEALERD_CGROUP_ROOT`), `api_token_file` (or `$HEALERD_API_TOKEN`), `max_actions_per_hour`, `shutdown_grace`, `history_size`, `retransmit_poll_interval`, `metrics_addr`, `node_name`, `dry_run`.
 
 Check a policy without starting the agent: `healerd -config healerd.yaml -check` (the systemd unit runs this before every start).
 
@@ -164,7 +183,8 @@ healer_remediations_total{action="restart_systemd",result="success",rule="api-oo
 healer_escalations_total{rule="api-oom-restart"} 0
 healer_circuit_open{rule="api-oom-restart"} 0          # gauge: alert on == 1
 healer_config_reloads_total{result="success"} 1
-healer_probe_hooks_attached 4
+healer_events_dropped_total 0
+healer_probe_hooks_attached 5
 healer_build_info{goversion="go1.24",version="v0.2.0"} 1
 ```
 
@@ -176,9 +196,9 @@ Alert on `healer_circuit_open == 1` (automatic remediation is off for that rule)
 |---|---|
 | `GET /metrics` | Prometheus metrics |
 | `GET /healthz` | Liveness |
-| `GET /status` | Every rule: window count, budget used, failures, circuit state |
+| `GET /status` | Every rule, and every target of rules with `per`: window count, budget used, failures, circuit state |
 | `GET /incidents?limit=N` | Recent decisions, newest first: remediations (with duration and error), suppressions (collapsed, with a count) and escalations, each with the full attributed event |
-| `POST /rules/{name}/reset` | Close a rule's circuit (bearer token if configured) |
+| `POST /rules/{name}/reset` | Close a rule's circuit, or with `?target=api.service` that of one target (bearer token if configured) |
 | `POST /reload` | Re-read the policy, like `SIGHUP` (bearer token if configured) |
 
 ```bash
@@ -189,7 +209,13 @@ curl -X POST -H "Authorization: Bearer $TOKEN" localhost:9464/rules/api-oom-rest
 ## Testing
 
 - `make test` (with `-race`): the engine (thresholds, windows, weighted retransmit counts, cooldown, budget, failure breaker, verify failures, reset, dry-run, matching, cgroup/unit matching, state persistence across restarts, corrupt state, reload semantics, incident history), cgroup attribution (unit/pod/container parsing, globbing, ID resolution), config validation, actions (templating, `delete_pod`, `raise_memory` growth, cap and path containment, unit guard, verify and escalation retries), OOM mark/exit pairing and its fallback, size parsing, metrics (counters and gauges) and the HTTP API (auth, reset, reload, incidents).
+- Unit tests for the rails above include hostile process names against a real shell, PID reuse, orphaned children, bounded state under floods, and shutdown. `go test -fuzz` targets cover the policy, size and cgroup parsers.
 - `make smoke` (CI, root), against the real kernel:
+  - a SIGSEGV that the process handles is not a `process_crash`; a segfault in a thread is one, reported once;
+  - 20 units whose cgroup is removed as soon as they crash are all attributed and handled, each with its own breaker;
+  - a process named `$(touch pwned)` crashes and nothing is executed;
+  - during a 3 s flood of several hundred thousand signals a real crash still gets through, every signal is either handled or counted as lost, and the log grows by less than 20 kB;
+  - SIGTERM lets a running remediation finish;
   - a process in a temporary cgroup is sent SIGSEGV: `crash_signal` and `process_exit` rules fire, and both events are attributed to the right cgroup and unit;
   - a process in a 32M cgroup allocates 256M and is OOM-killed: the `oom_kill` event carries its name and unit within 1.5 s (so from the kernel path, not the fallback), and `raise_memory` lifts the limit to its 48M cap;
   - SYNs to IPv4 and IPv6 addresses behind a `dummy` interface (which drops everything) are retransmitted, and both retransmit rules fire;
@@ -218,6 +244,7 @@ cmd/healerd            agent binary, HTTP API, reload, replay mode
 - [x] Per-cgroup / per-pod attribution (cgroup ID in events)
 - [x] Persist breaker state across agent restarts
 - [x] Kubernetes-native action: delete pod
+- [x] Per-target breakers, agent-wide budget
 - [x] Hot reload, incident history, API auth
 - [ ] Run-queue latency and disk I/O latency signals
 - [ ] Kubernetes-native action: scale deployment

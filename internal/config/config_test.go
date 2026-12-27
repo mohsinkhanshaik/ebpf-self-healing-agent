@@ -217,3 +217,59 @@ func TestRaiseMemoryValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestPerAndLimitsValidation(t *testing.T) {
+	const head = "rules:\n  - {name: a, action: {type: exec, command: [x]}, "
+	for _, good := range []string{
+		head + "signal: process_crash, per: unit}",
+		head + "signal: oom_kill, per: pod}\nmax_actions_per_hour: 20\nshutdown_grace: 5s",
+		head + "signal: tcp_retransmit, per: dest}",
+		"rules:\n  - {name: a, signal: oom_kill, action: {type: webhook, timeout: 5s, url: \"https://${NODE}:9000/${COMM}\"}}",
+	} {
+		if _, err := Parse([]byte(good)); err != nil {
+			t.Errorf("%s\n%v", good, err)
+		}
+	}
+	for _, bad := range []string{
+		head + "signal: oom_kill, per: host}",
+		head + "signal: oom_kill, per: dest}",
+		head + "signal: tcp_retransmit, per: unit}",
+		head + "signal: oom_kill, window: -1m}",
+		head + "signal: oom_kill, cooldown: -1s}",
+		head + "signal: oom_kill, max_per_hour: -1}",
+		head + "signal: oom_kill}\nmax_actions_per_hour: -1",
+		head + "signal: oom_kill, escalate: {webhook: hooks.slack.com/x}}",
+		head + "signal: oom_kill, verify: {http_get: \"127.0.0.1:8080/healthz\"}}",
+		head + "signal: oom_kill, verify: {http_get: \"http://h/\", retries: -1}}",
+	} {
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Errorf("accepted: %s", bad)
+		}
+	}
+	// Webhook URLs are credentials; errors end up in logs.
+	_, err := Parse([]byte(head + "signal: oom_kill, escalate: {webhook: \"htps://hooks/SECRET\"}}"))
+	if err == nil || strings.Contains(err.Error(), "SECRET") {
+		t.Errorf("err = %v", err)
+	}
+	if n, err := ParseBytes("0.0001"); err == nil {
+		t.Errorf("ParseBytes(0.0001) = %d", n)
+	}
+}
+
+func FuzzParse(f *testing.F) {
+	f.Add([]byte("rules:\n  - {name: a, signal: oom_kill, per: unit, action: {type: raise_memory, max_memory: 1G}}"))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		if c, err := Parse(b); err == nil {
+			c.WatchedComms()
+		}
+	})
+}
+
+func FuzzParseBytes(f *testing.F) {
+	f.Add("1.5Gi")
+	f.Fuzz(func(t *testing.T, s string) {
+		if n, err := ParseBytes(s); err == nil && n == 0 {
+			t.Fatalf("ParseBytes(%q) = 0", s)
+		}
+	})
+}

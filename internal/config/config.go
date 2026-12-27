@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -52,14 +54,34 @@ type Config struct {
 	// HistorySize is how many recent decisions GET /incidents keeps.
 	HistorySize int `yaml:"history_size"`
 
+	// MaxActionsPerHour caps remediations across all rules and targets, as a
+	// last line of defence against a policy that misfires. 0 = no cap.
+	MaxActionsPerHour int `yaml:"max_actions_per_hour"`
+	// ShutdownGrace is how long a stopping agent lets running remediations
+	// finish before it cancels them.
+	ShutdownGrace time.Duration `yaml:"shutdown_grace"`
+
 	Rules []Rule `yaml:"rules"`
 }
 
+// Values of Rule.Per.
+const (
+	PerUnit      = "unit"
+	PerCgroup    = "cgroup"
+	PerPod       = "pod"
+	PerContainer = "container"
+	PerComm      = "comm"
+	PerDest      = "dest"
+)
+
 // Rule maps a signal pattern to a remediation.
 type Rule struct {
-	Name        string        `yaml:"name"`
-	Signal      signals.Kind  `yaml:"signal"`
-	Match       Match         `yaml:"match"`
+	Name   string       `yaml:"name"`
+	Signal signals.Kind `yaml:"signal"`
+	Match  Match        `yaml:"match"`
+	// Per keeps the window, cooldown, budget and breaker separately for every
+	// unit, cgroup, pod, container, comm or dest, instead of one for the rule.
+	Per         string        `yaml:"per"`
 	Threshold   uint64        `yaml:"threshold"`
 	Window      time.Duration `yaml:"window"`
 	Cooldown    time.Duration `yaml:"cooldown"`
@@ -94,6 +116,8 @@ type Action struct {
 	// 1.5), never above MaxMemory ("2G", "512M", bytes).
 	Factor    float64 `yaml:"factor"`
 	MaxMemory string  `yaml:"max_memory"`
+	// Timeout for the action itself, not its verification (default 30s).
+	Timeout time.Duration `yaml:"timeout"`
 }
 
 // MaxMemoryBytes is the parsed raise_memory ceiling.
@@ -125,6 +149,9 @@ func ParseBytes(s string) (uint64, error) {
 		return 0, fmt.Errorf("invalid size %q", s)
 	}
 	v := n * mult
+	if v < 1 {
+		return 0, fmt.Errorf("size %q is less than a byte", s)
+	}
 	if v >= math.MaxInt64 {
 		return 0, fmt.Errorf("size %q is too large", s)
 	}
@@ -191,6 +218,9 @@ func (c *Config) applyDefaults() {
 	if c.HistorySize == 0 {
 		c.HistorySize = 200
 	}
+	if c.ShutdownGrace == 0 {
+		c.ShutdownGrace = 25 * time.Second // below Kubernetes' default of 30s
+	}
 	for i := range c.Rules {
 		r := &c.Rules[i]
 		if r.Threshold == 0 {
@@ -237,6 +267,15 @@ func (c *Config) Validate() error {
 	if c.HistorySize < 0 {
 		errs = append(errs, errors.New("history_size must not be negative"))
 	}
+	if c.MaxActionsPerHour < 0 {
+		errs = append(errs, errors.New("max_actions_per_hour must not be negative"))
+	}
+	if c.RetransmitPoll < 0 {
+		errs = append(errs, errors.New("retransmit_poll_interval must not be negative"))
+	}
+	if c.ShutdownGrace < 0 {
+		errs = append(errs, errors.New("shutdown_grace must not be negative"))
+	}
 	seen := map[string]bool{}
 	for i, r := range c.Rules {
 		bad := func(format string, a ...any) {
@@ -248,6 +287,25 @@ func (c *Config) Validate() error {
 			bad("duplicate name")
 		}
 		seen[r.Name] = true
+
+		if r.Window < 0 || r.Cooldown < 0 || r.Action.Timeout < 0 {
+			bad("window, cooldown and action.timeout must not be negative")
+		}
+		if r.MaxPerHour < 0 || r.MaxFailures < 0 {
+			bad("max_per_hour and max_consecutive_failures must not be negative")
+		}
+		switch r.Per {
+		case "", PerUnit, PerCgroup, PerPod, PerContainer, PerComm:
+			if r.Per != "" && r.Signal == signals.TCPRetransmit {
+				bad("tcp_retransmit events carry no process, so per can only be %q", PerDest)
+			}
+		case PerDest:
+			if r.Signal != signals.TCPRetransmit {
+				bad("per: dest only applies to tcp_retransmit")
+			}
+		default:
+			bad("unknown per %q (want unit, cgroup, pod, container, comm or dest)", r.Per)
+		}
 
 		if !r.Signal.Valid() {
 			bad("unknown signal %q", r.Signal)
@@ -293,6 +351,8 @@ func (c *Config) Validate() error {
 		case ActionWebhook:
 			if r.Action.URL == "" {
 				bad("webhook needs action.url")
+			} else if err := checkURL(r.Action.URL); err != nil {
+				bad("action.url: %v", err)
 			}
 		case ActionKillProcess:
 			if r.Signal == signals.TCPRetransmit {
@@ -319,14 +379,39 @@ func (c *Config) Validate() error {
 			bad("unknown action.type %q", r.Action.Type)
 		}
 
-		if r.Verify != nil && r.Verify.HTTPGet == "" {
-			bad("verify needs http_get")
+		if v := r.Verify; v != nil {
+			if v.HTTPGet == "" {
+				bad("verify needs http_get")
+			} else if err := checkURL(v.HTTPGet); err != nil {
+				bad("verify.http_get: %v", err)
+			}
+			if v.InitialDelay < 0 || v.Timeout < 0 || v.Interval < 0 || v.Retries < 0 {
+				bad("verify settings must not be negative")
+			}
 		}
-		if r.Escalate != nil && r.Escalate.Webhook == "" {
-			bad("escalate needs webhook")
+		if r.Escalate != nil {
+			if r.Escalate.Webhook == "" {
+				bad("escalate needs webhook")
+			} else if err := checkURL(r.Escalate.Webhook); err != nil {
+				bad("escalate.webhook: %v", err)
+			}
 		}
 	}
 	return errors.Join(errs...)
+}
+
+var templateRe = regexp.MustCompile(`\$\{[A-Z_]+\}`)
+
+// checkURL catches a URL that could never work, which would otherwise only
+// show when a human should have been paged.
+func checkURL(s string) error {
+	// Templates may stand anywhere, also in the host. The URL is not repeated
+	// in the error: webhook URLs are secrets.
+	u, err := url.Parse(templateRe.ReplaceAllString(s, "x"))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("not a valid http(s) URL")
+	}
+	return nil
 }
 
 // APIToken returns the bearer token for mutating endpoints, or "" if none is

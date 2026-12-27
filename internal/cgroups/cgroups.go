@@ -59,6 +59,27 @@ func Describe(path string) Info {
 	return info
 }
 
+// SystemUnit returns the unit of the host's system manager that owns a cgroup:
+// the first path segment that is not a slice. It is "" when that is not a
+// unit (cgroupfs container drivers).
+//
+// It differs from Info.Unit for nested managers. Everything below
+// user@1000.service or a container is named by whoever runs there, so a
+// "sshd.service" in it has nothing to do with the host's sshd.service.
+func SystemUnit(path string) string {
+	for _, s := range strings.Split(strings.Trim(path, "/"), "/") {
+		switch {
+		case strings.HasSuffix(s, ".slice"):
+			continue
+		case strings.HasSuffix(s, ".service"), strings.HasSuffix(s, ".scope"),
+			strings.HasSuffix(s, ".socket"), strings.HasSuffix(s, ".mount"), strings.HasSuffix(s, ".swap"):
+			return s
+		}
+		return ""
+	}
+	return ""
+}
+
 // ParseProcCgroup extracts the cgroup v2 path from /proc/<pid>/cgroup. On a
 // hybrid hierarchy it falls back to the name=systemd controller.
 func ParseProcCgroup(b []byte) string {
@@ -149,6 +170,48 @@ type Resolver struct {
 	mu        sync.Mutex
 	byID      map[uint64]string
 	lastBuild time.Time
+
+	// Paths reported by the kernel when the cgroup was created. They stay
+	// known after the cgroup is removed, which for a crashing service
+	// happens before its crash is processed.
+	learned map[uint64]string
+	order   []uint64 // learned IDs, oldest first
+
+	info map[string]Info // Describe, cached; bounded
+}
+
+// maxLearned bounds the cgroups remembered from creation events. Older ones
+// that still exist are found by scanning.
+const maxLearned = 4096
+
+// Learn records the path of a newly created cgroup.
+func (r *Resolver) Learn(id uint64, path string) {
+	if r == nil || id == 0 || path == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.learned == nil {
+		r.learned = map[uint64]string{}
+	}
+	if _, ok := r.learned[id]; !ok {
+		if len(r.order) >= maxLearned {
+			delete(r.learned, r.order[0])
+			r.order = r.order[1:]
+		}
+		r.order = append(r.order, id)
+	}
+	r.learned[id] = path
+}
+
+// Refresh scans the cgroup tree now.
+func (r *Resolver) Refresh() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rebuild()
 }
 
 // NewResolver returns a resolver for the given cgroup root.
@@ -182,6 +245,9 @@ func (r *Resolver) FromID(id uint64) string {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if p, ok := r.learned[id]; ok {
+		return p
+	}
 	if p, ok := r.byID[id]; ok {
 		return p
 	}
@@ -233,5 +299,21 @@ func (r *Resolver) Lookup(id uint64, pid uint32) Info {
 	if p == "" {
 		p = r.FromPID(pid)
 	}
-	return Describe(p)
+	return r.describe(p)
+}
+
+const maxDescribed = 8192
+
+func (r *Resolver) describe(p string) Info {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if i, ok := r.info[p]; ok {
+		return i
+	}
+	if r.info == nil || len(r.info) >= maxDescribed {
+		r.info = map[string]Info{}
+	}
+	i := Describe(p)
+	r.info[p] = i
+	return i
 }

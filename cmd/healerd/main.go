@@ -18,6 +18,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -105,6 +106,8 @@ func run() int {
 		Metrics:     reg,
 		StatePath:   stateFile,
 		HistorySize: cfg.HistorySize,
+
+		MaxActionsPerHour: cfg.MaxActionsPerHour,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -154,6 +157,7 @@ func run() int {
 		if !dryRunFlagSet {
 			eng.SetDryRun(next.DryRun)
 		}
+		eng.SetMaxActionsPerHour(next.MaxActionsPerHour)
 		eng.Reload(next.Rules)
 		apiToken.Store(nextToken)
 		for _, d := range []struct{ name, old, new string }{
@@ -180,6 +184,9 @@ func run() int {
 		}
 	}()
 
+	if token == "" && !loopbackOnly(cfg.MetricsAddr) {
+		log.Warn("the HTTP API is reachable from the network without a token; anyone who can connect can reset breakers and read incidents. Set api_token_file, or bind metrics_addr to 127.0.0.1", "metrics_addr", cfg.MetricsAddr)
+	}
 	log.Info("healerd started", "version", version, "node", cfg.NodeName, "rules", len(cfg.Rules),
 		"hooks", p.Attached(), "dry_run", cfg.DryRun, "metrics", cfg.MetricsAddr,
 		"state_file", cfg.StateFile, "api_auth", token != "")
@@ -191,6 +198,21 @@ func run() int {
 	events := make(chan signals.Event, 4096)
 	probeErr := make(chan error, 1)
 	go func() { probeErr <- p.Run(ctx, events, cfg.RetransmitPoll) }()
+
+	reg.Describe("healer_events_dropped_total", "Kernel events lost because the ring buffer was full.")
+	reg.Add("healer_events_dropped_total", 0)
+	var lost uint64
+	countDrops := func() {
+		n, err := p.Dropped()
+		if err != nil || n <= lost {
+			return
+		}
+		reg.Add("healer_events_dropped_total", float64(n-lost))
+		log.Warn("kernel events lost: more signals than the agent could process", "count", n-lost)
+		lost = n
+	}
+	dropTick := time.NewTicker(5 * time.Second)
+	defer dropTick.Stop()
 
 	code := 0
 loop:
@@ -206,16 +228,21 @@ loop:
 			break loop
 		case <-hup:
 			_ = reload()
+		case <-dropTick.C:
+			countDrops()
 		case ev := <-events:
 			eng.Handle(ctx, ev)
 		}
 	}
 
-	log.Info("shutting down; waiting for in-flight remediations")
+	stop() // a second signal ends the agent at once
+	log.Info("shutting down; waiting for in-flight remediations", "grace", cfg.ShutdownGrace.String())
+	if !eng.Shutdown(cfg.ShutdownGrace) {
+		log.Warn("remediations still running after the grace period were cancelled")
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
-	eng.Wait()
 	return code
 }
 
@@ -246,9 +273,17 @@ func newMux(reg *metrics.Registry, eng *engine.Engine, token func() string, relo
 		writeJSON(w, eng.Incidents(limit))
 	})
 	// Close a rule's circuit breaker once a human has fixed the root cause.
+	// ?target=api.service resets one target of a rule with "per".
 	mux.HandleFunc("POST /rules/{name}/reset", authorized(token, func(w http.ResponseWriter, r *http.Request) {
-		if !eng.Reset(r.PathValue("name")) {
-			http.Error(w, "unknown rule", http.StatusNotFound)
+		name := r.PathValue("name")
+		ok := false
+		if q := r.URL.Query(); q.Has("target") {
+			ok = eng.ResetTarget(name, q.Get("target"))
+		} else {
+			ok = eng.Reset(name)
+		}
+		if !ok {
+			http.Error(w, "unknown rule or target", http.StatusNotFound)
 			return
 		}
 		fmt.Fprintln(w, "reset")
@@ -263,6 +298,16 @@ func newMux(reg *metrics.Registry, eng *engine.Engine, token func() string, relo
 		}))
 	}
 	return mux
+}
+
+// loopbackOnly reports whether a listen address is only reachable locally.
+func loopbackOnly(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return host == "localhost" || (ip != nil && ip.IsLoopback())
 }
 
 func authorized(token func() string, next http.HandlerFunc) http.HandlerFunc {

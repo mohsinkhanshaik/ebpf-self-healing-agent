@@ -10,9 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os/exec"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/mohsinkhanshaik/ebpf-self-healing-agent/internal/config"
@@ -32,9 +29,9 @@ type Runner struct {
 	EscalateAttempts int
 	EscalateBackoff  time.Duration
 
-	// run executes a command; output executes one and returns its stdout.
+	// run executes a command with extra environment variables; output executes one and returns its stdout.
 	// Both are replaced in tests.
-	run    func(ctx context.Context, name string, args ...string) error
+	run    func(ctx context.Context, env []string, name string, args ...string) error
 	output func(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
@@ -50,81 +47,34 @@ func NewRunner(node string) *Runner {
 	}
 }
 
-func commandOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
-	var stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if len(msg) > 512 {
-			msg = msg[:512] + "..."
-		}
-		return nil, fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, msg)
-	}
-	return out, nil
-}
-
-func runCommand(ctx context.Context, name string, args ...string) error {
-	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
-	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if len(msg) > 512 {
-			msg = msg[:512] + "..."
-		}
-		return fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, msg)
-	}
-	return nil
-}
-
 // Execute runs the rule's action for ev.
 func (r *Runner) Execute(ctx context.Context, rule config.Rule, ev signals.Event) error {
 	a := rule.Action
 	switch a.Type {
 	case config.ActionRestartSystemd:
-		unit := r.expand(a.Unit, rule, ev)
-		if unit == "" || strings.HasPrefix(unit, ".") {
-			return fmt.Errorf("no systemd unit to restart (the event was not attributed to one; unit template %q)", a.Unit)
+		unit, err := r.systemUnit(a.Unit, rule, ev)
+		if err != nil {
+			return err
 		}
-		return r.run(ctx, "systemctl", "restart", unit)
+		return r.run(ctx, nil, "systemctl", "restart", unit)
 	case config.ActionKillProcess:
 		if ev.PID == 0 {
-			return errors.New("event has no PID")
+			return errNoPID
 		}
-		return killPID(int(ev.PID), a.Signal)
+		return killPID(int(ev.PID), a.Signal, ev.Comm)
 	case config.ActionExec:
-		args := make([]string, len(a.Command))
-		for i, s := range a.Command {
-			args[i] = r.expand(s, rule, ev)
-		}
-		return r.run(ctx, args[0], args[1:]...)
+		args := r.expandCommand(a.Command, rule, ev)
+		return r.run(ctx, r.vars(rule, ev).env(), args[0], args[1:]...)
 	case config.ActionCordonNode:
-		return r.run(ctx, "kubectl", "cordon", r.NodeName)
+		return r.run(ctx, nil, "kubectl", "cordon", r.NodeName)
 	case config.ActionDeletePod:
 		return r.deletePod(ctx, ev)
 	case config.ActionRaiseMemory:
 		return r.raiseMemory(a, ev)
 	case config.ActionWebhook:
-		return r.post(ctx, r.expand(a.URL, rule, ev), r.payload(rule, ev, "remediation", ""))
+		return r.post(ctx, r.expandURL(a.URL, rule, ev), r.payload(rule, ev, "remediation", ""))
 	}
 	return fmt.Errorf("unknown action %q", a.Type)
-}
-
-// expand replaces ${PID}, ${COMM}, ${DEST}, ${SIGNAL}, ${NODE}, ${RULE},
-// ${CGROUP}, ${UNIT}, ${POD_UID} and ${CONTAINER_ID}.
-func (r *Runner) expand(s string, rule config.Rule, ev signals.Event) string {
-	return strings.NewReplacer(
-		"${PID}", strconv.FormatUint(uint64(ev.PID), 10),
-		"${COMM}", ev.Comm,
-		"${DEST}", ev.Dest,
-		"${SIGNAL}", strconv.Itoa(ev.Signal),
-		"${NODE}", r.NodeName,
-		"${RULE}", rule.Name,
-		"${CGROUP}", ev.Cgroup,
-		"${UNIT}", ev.Unit,
-		"${POD_UID}", ev.PodUID,
-		"${CONTAINER_ID}", ev.ContainerID,
-	).Replace(s)
 }
 
 // deletePod deletes the pod that owns the event's process, so its controller
@@ -154,7 +104,7 @@ func (r *Runner) deletePod(ctx context.Context, ev signals.Event) error {
 	for _, p := range list.Items {
 		if p.Metadata.UID == ev.PodUID {
 			// --wait=false: the action timeout should cover the API call, not graceful shutdown.
-			return r.run(ctx, "kubectl", "delete", "pod", "--namespace", p.Metadata.Namespace,
+			return r.run(ctx, nil, "kubectl", "delete", "pod", "--namespace", p.Metadata.Namespace,
 				p.Metadata.Name, "--wait=false")
 		}
 	}
