@@ -6,6 +6,9 @@ retransmit_poll_interval: 1s
 state_file: /var/lib/healerd/state.json  # open circuits survive agent restarts
 # api_token_file: /etc/healerd/token     # require a bearer token for POST endpoints
 
+# max_actions_per_hour: 30               # across all rules, whatever they say
+# shutdown_grace: 25s                    # let running remediations finish on SIGTERM
+
 rules:
   # The API keeps getting OOM-killed: restart it, but stop after 3 restarts an
   # hour. Repeated OOMs mean a leak or a bad deploy, which a restart won't fix.
@@ -43,10 +46,13 @@ rules:
       command: ["/usr/local/bin/collect-diagnostics", "--pid=${PID}", "--comm=${COMM}", "--node=${NODE}"]
 
   # Any systemd service that segfaults gets restarted - the unit is read from
-  # the crashing process's cgroup, so one rule covers every service.
+  # the crashing process's cgroup, so one rule covers every service. With
+  # "per: unit" each has its own cooldown, budget and breaker.
   - name: any-service-segfault
-    signal: crash_signal
+    signal: process_crash          # died of it; crash_signal is also sent to
+                                   # programs that handle it, such as JVMs
     match: { cgroup: "/system.slice/*.service", signals: [11] }
+    per: unit
     cooldown: 5m
     max_per_hour: 2
     action: { type: restart_systemd, unit: "${UNIT}" }

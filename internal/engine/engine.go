@@ -7,7 +7,11 @@
 //   - a circuit breaker that stops acting and pages a human after repeated
 //     failed remediations or an exhausted budget
 //   - one in-flight remediation per rule
+//   - an action budget for the whole agent
 //   - global dry-run mode
+//
+// With "per", a rule keeps all of this separately for every unit, pod,
+// cgroup, process name or destination.
 //
 // Breaker state, budgets and cooldowns can be persisted to disk, so an agent
 // restart (crash, upgrade, node reboot) never silently re-arms a rule that a
@@ -54,10 +58,12 @@ type Options struct {
 	Verifier      Verifier
 	Escalator     Escalator
 	DryRun        bool
-	ActionTimeout time.Duration
-	Now           func() time.Time
-	Logger        *slog.Logger
-	Metrics       *metrics.Registry
+	ActionTimeout time.Duration // for actions that do not set their own
+	// MaxActionsPerHour caps remediations across all rules; 0 = no cap.
+	MaxActionsPerHour int
+	Now               func() time.Time
+	Logger            *slog.Logger
+	Metrics           *metrics.Registry
 
 	// StatePath, if set, is where breaker state is loaded from at start and
 	// saved to after every change. Nothing is persisted in dry-run mode.
@@ -75,22 +81,15 @@ type Engine struct {
 	history []Incident // oldest first, at most opts.HistorySize
 	wg      sync.WaitGroup
 	saveMu  sync.Mutex
-}
 
-type sample struct {
-	at time.Time
-	n  uint64
-}
+	maxPerHour int         // agent-wide budget
+	actions    []time.Time // remediations in the last hour, all rules
+	stopping   bool
 
-type ruleState struct {
-	cfg        config.Rule
-	window     []sample
-	lastAction time.Time
-	actions    []time.Time
-	failures   int
-	open       bool
-	openReason string
-	inFlight   bool
+	// base outlives the caller's context: a shutdown lets running
+	// remediations finish instead of killing them half way.
+	base   context.Context
+	cancel context.CancelFunc
 }
 
 // RuleStatus is a point-in-time view of a rule, served on /status.
@@ -106,6 +105,23 @@ type RuleStatus struct {
 	CircuitReason       string    `json:"circuit_reason,omitempty"`
 	InFlight            bool      `json:"in_flight"`
 	LastAction          time.Time `json:"last_action,omitempty"`
+
+	// For rules with "per": what the targets are, and the state of each. The
+	// fields above then sum up all of them.
+	Per     string         `json:"per,omitempty"`
+	Targets []TargetStatus `json:"targets,omitempty"`
+}
+
+// TargetStatus is the state of one target of a rule with "per".
+type TargetStatus struct {
+	Target              string    `json:"target"`
+	WindowCount         uint64    `json:"window_count"`
+	ActionsLastHour     int       `json:"actions_last_hour"`
+	ConsecutiveFailures int       `json:"consecutive_failures"`
+	CircuitOpen         bool      `json:"circuit_open"`
+	CircuitReason       string    `json:"circuit_reason,omitempty"`
+	InFlight            bool      `json:"in_flight"`
+	LastAction          time.Time `json:"last_action,omitempty"`
 }
 
 // Incident outcomes.
@@ -115,12 +131,15 @@ const (
 	OutcomeDryRun     = "dry_run"
 	OutcomeSuppressed = "suppressed"
 	OutcomeEscalated  = "escalated"
+	// OutcomeInterrupted is a remediation cut short by the agent's shutdown.
+	OutcomeInterrupted = "interrupted"
 )
 
 // Incident is one decision the engine made, served on /incidents.
 type Incident struct {
 	Time       time.Time     `json:"time"`
 	Rule       string        `json:"rule"`
+	Target     string        `json:"target,omitempty"` // for rules with "per"
 	Action     string        `json:"action,omitempty"`
 	Outcome    string        `json:"outcome"`
 	Reason     string        `json:"reason,omitempty"`
@@ -144,9 +163,10 @@ func New(rules []config.Rule, opts Options) *Engine {
 	if opts.HistorySize == 0 {
 		opts.HistorySize = 200
 	}
-	e := &Engine{opts: opts, dryRun: opts.DryRun}
+	e := &Engine{opts: opts, dryRun: opts.DryRun, maxPerHour: opts.MaxActionsPerHour}
+	e.base, e.cancel = context.WithCancel(context.Background())
 	for _, r := range rules {
-		e.rules = append(e.rules, &ruleState{cfg: r})
+		e.rules = append(e.rules, newRuleState(r))
 	}
 	m := opts.Metrics
 	m.Describe("healer_events_total", "Signals observed, by kind.")
@@ -174,66 +194,97 @@ func New(rules []config.Rule, opts Options) *Engine {
 // under the lock, so a concurrent Reload never races with a running action.
 type job struct {
 	rs       *ruleState
+	t        *target
+	key      string
 	cfg      config.Rule
 	dryRun   bool
 	escalate string
 }
 
-// Handle feeds one event through every rule. Remediations run asynchronously.
+// Handle feeds one event through every rule. Remediations run asynchronously
+// and are not tied to ctx; use Shutdown to stop them.
 func (e *Engine) Handle(ctx context.Context, ev signals.Event) {
 	e.opts.Metrics.Add("healer_events_total", float64(ev.Weight()), "signal", string(ev.Kind))
+	if ctx.Err() != nil {
+		return
+	}
 
 	var jobs []job
 	changed := false
 
 	e.mu.Lock()
+	if e.stopping {
+		e.mu.Unlock()
+		return
+	}
 	now := e.opts.Now()
 	for _, rs := range e.rules {
 		if !matches(rs.cfg, ev) {
 			continue
 		}
-		rs.add(now, ev.Weight())
-		if rs.sum(now) < rs.cfg.Threshold {
+		key := targetKey(rs.cfg.Per, ev)
+		t := rs.target(key, now)
+		t.add(now, ev.Weight(), rs.cfg.Window)
+		if t.sum(now, rs.cfg.Window) < rs.cfg.Threshold {
 			continue
 		}
 		e.opts.Metrics.Inc("healer_rule_triggers_total", "rule", rs.cfg.Name)
 
-		reason := rs.blocked(now)
+		reason := t.blocked(now, rs.cfg)
+		if reason == "" && rs.ruleOpen() {
+			reason = "circuit_open"
+		}
+		if reason == "" && e.maxPerHour > 0 {
+			if e.actions = pruneHour(e.actions, now); len(e.actions) >= e.maxPerHour {
+				reason = "agent_budget_exhausted"
+			}
+		}
 		if reason != "" {
 			e.opts.Metrics.Inc("healer_suppressed_total", "rule", rs.cfg.Name, "reason", reason)
-			e.opts.Logger.Warn("remediation suppressed", "rule", rs.cfg.Name, "reason", reason)
-			e.record(Incident{Time: now, Rule: rs.cfg.Name, Action: rs.cfg.Action.Type, Outcome: OutcomeSuppressed, Reason: reason, Event: ev})
+			if ok, skipped := t.logSuppressed(now, reason); ok {
+				attrs := []any{"rule", rs.cfg.Name, "reason", reason}
+				if key != "" {
+					attrs = append(attrs, "target", key)
+				}
+				if skipped > 0 {
+					attrs = append(attrs, "not_logged", skipped)
+				}
+				e.opts.Logger.Warn("remediation suppressed", attrs...)
+			}
+			e.record(Incident{Time: now, Rule: rs.cfg.Name, Target: key, Action: rs.cfg.Action.Type, Outcome: OutcomeSuppressed, Reason: reason, Event: ev})
 			if reason == "budget_exhausted" {
-				rs.open, rs.openReason = true, reason
+				t.open, t.openReason = true, reason
 				e.setCircuitGauge(rs)
 				changed = true
-				jobs = append(jobs, job{rs: rs, cfg: rs.cfg, dryRun: e.dryRun, escalate: fmt.Sprintf(
+				jobs = append(jobs, job{rs: rs, t: t, key: key, cfg: rs.cfg, dryRun: e.dryRun, escalate: fmt.Sprintf(
 					"rule fired more than %d times in an hour; automatic remediation is not fixing the problem", rs.cfg.MaxPerHour)})
 			}
 			continue
 		}
 
-		rs.window = nil
-		rs.lastAction = now
-		rs.actions = append(rs.actions, now)
-		rs.inFlight = true
+		t.clearWindow()
+		t.lastAction = now
+		t.actions = append(t.actions, now)
+		e.actions = append(e.actions, now)
+		t.inFlight = true
 		changed = true
-		jobs = append(jobs, job{rs: rs, cfg: rs.cfg, dryRun: e.dryRun})
+		jobs = append(jobs, job{rs: rs, t: t, key: key, cfg: rs.cfg, dryRun: e.dryRun})
 	}
+	// Under the lock, so Shutdown never waits on a group that still grows.
+	e.wg.Add(len(jobs))
 	e.mu.Unlock()
 
 	if changed {
 		e.save()
 	}
 	for _, j := range jobs {
-		e.wg.Add(1)
 		go func(j job) {
 			defer e.wg.Done()
 			if j.escalate != "" {
-				e.escalate(ctx, j.cfg, j.dryRun, j.escalate, ev)
+				e.escalate(e.base, j, j.escalate, ev)
 				return
 			}
-			e.remediate(ctx, j, ev)
+			e.remediate(e.base, j, ev)
 		}(j)
 	}
 }
@@ -241,6 +292,9 @@ func (e *Engine) Handle(ctx context.Context, ev signals.Event) {
 func (e *Engine) remediate(ctx context.Context, j job, ev signals.Event) {
 	r := j.cfg
 	log := e.opts.Logger.With("rule", r.Name, "action", r.Action.Type, "signal", ev.Kind, "pid", ev.PID, "comm", ev.Comm, "dest", ev.Dest)
+	if j.key != "" {
+		log = log.With("target", j.key)
+	}
 	if ev.Cgroup != "" {
 		log = log.With("cgroup", ev.Cgroup)
 	}
@@ -256,7 +310,11 @@ func (e *Engine) remediate(ctx context.Context, j job, ev signals.Event) {
 		log.Info("dry run: would remediate")
 	} else {
 		log.Info("remediating")
-		actx, cancel := context.WithTimeout(ctx, e.opts.ActionTimeout)
+		timeout := e.opts.ActionTimeout
+		if r.Action.Timeout > 0 {
+			timeout = r.Action.Timeout
+		}
+		actx, cancel := context.WithTimeout(ctx, timeout)
 		err = e.opts.Actuator.Execute(actx, r, ev)
 		cancel()
 		if err != nil {
@@ -268,23 +326,29 @@ func (e *Engine) remediate(ctx context.Context, j job, ev signals.Event) {
 		}
 		if err != nil {
 			result = OutcomeFailure
+			if ctx.Err() != nil {
+				// The agent stopped it; that says nothing about the action.
+				result = OutcomeInterrupted
+			}
 		}
 	}
 
 	var giveUp string
 	e.mu.Lock()
-	j.rs.inFlight = false
-	if err != nil {
-		j.rs.failures++
-		if j.rs.failures >= r.MaxFailures && !j.rs.open {
-			j.rs.open, j.rs.openReason = true, "consecutive_failures"
+	j.t.inFlight = false
+	switch result {
+	case OutcomeFailure:
+		j.t.failures++
+		if j.t.failures >= r.MaxFailures && !j.t.open {
+			j.t.open, j.t.openReason = true, "consecutive_failures"
 			e.setCircuitGauge(j.rs)
-			giveUp = fmt.Sprintf("%d consecutive remediations failed, last error: %v", j.rs.failures, err)
+			giveUp = fmt.Sprintf("%d consecutive remediations failed, last error: %v", j.t.failures, err)
 		}
-	} else {
-		j.rs.failures = 0
+	case OutcomeInterrupted:
+	default:
+		j.t.failures = 0
 	}
-	inc := Incident{Time: start, Rule: r.Name, Action: r.Action.Type, Outcome: result,
+	inc := Incident{Time: start, Rule: r.Name, Target: j.key, Action: r.Action.Type, Outcome: result,
 		DurationMS: e.opts.Now().Sub(start).Milliseconds(), Event: ev}
 	if err != nil {
 		inc.Error = err.Error()
@@ -300,17 +364,21 @@ func (e *Engine) remediate(ctx context.Context, j job, ev signals.Event) {
 		log.Info("remediation succeeded")
 	}
 	if giveUp != "" {
-		e.escalate(ctx, r, j.dryRun, giveUp, ev)
+		e.escalate(ctx, j, giveUp, ev)
 	}
 }
 
-func (e *Engine) escalate(ctx context.Context, r config.Rule, dryRun bool, reason string, ev signals.Event) {
+func (e *Engine) escalate(ctx context.Context, j job, reason string, ev signals.Event) {
+	r := j.cfg
+	if j.key != "" {
+		reason = j.key + ": " + reason
+	}
 	e.opts.Metrics.Inc("healer_escalations_total", "rule", r.Name)
 	e.opts.Logger.Error("ESCALATION: circuit open, automatic remediation disabled for rule", "rule", r.Name, "reason", reason)
 	e.mu.Lock()
-	e.record(Incident{Time: e.opts.Now(), Rule: r.Name, Outcome: OutcomeEscalated, Reason: reason, Event: ev})
+	e.record(Incident{Time: e.opts.Now(), Rule: r.Name, Target: j.key, Outcome: OutcomeEscalated, Reason: reason, Event: ev})
 	e.mu.Unlock()
-	if dryRun || r.Escalate == nil || e.opts.Escalator == nil {
+	if j.dryRun || r.Escalate == nil || e.opts.Escalator == nil {
 		return
 	}
 	ectx, cancel := context.WithTimeout(ctx, e.opts.ActionTimeout)
@@ -320,24 +388,41 @@ func (e *Engine) escalate(ctx context.Context, r config.Rule, dryRun bool, reaso
 	}
 }
 
-// Reset closes a rule's circuit breaker after a human has looked at it.
-func (e *Engine) Reset(name string) bool {
+// Reset closes a rule's circuit breaker, for all of its targets, after a
+// human has looked at it.
+func (e *Engine) Reset(name string) bool { return e.reset(name, nil) }
+
+// ResetTarget closes the breaker of one target of a rule with "per".
+func (e *Engine) ResetTarget(name, key string) bool { return e.reset(name, &key) }
+
+func (e *Engine) reset(name string, only *string) bool {
 	e.mu.Lock()
 	found := false
 	for _, rs := range e.rules {
-		if rs.cfg.Name == name {
-			rs.open, rs.openReason = false, ""
-			rs.failures = 0
-			rs.actions = nil
-			rs.window = nil
-			e.setCircuitGauge(rs)
-			found = true
-			break
+		if rs.cfg.Name != name {
+			continue
 		}
+		found = only == nil
+		for k, t := range rs.targets {
+			if only != nil && k != *only {
+				continue
+			}
+			t.open, t.openReason = false, ""
+			t.failures = 0
+			t.actions = nil
+			t.clearWindow()
+			found = true
+		}
+		e.setCircuitGauge(rs)
+		break
 	}
 	e.mu.Unlock()
 	if found {
-		e.opts.Logger.Info("circuit reset by operator", "rule", name)
+		attrs := []any{"rule", name}
+		if only != nil {
+			attrs = append(attrs, "target", *only)
+		}
+		e.opts.Logger.Info("circuit reset by operator", attrs...)
 		e.save()
 	}
 	return found
@@ -347,6 +432,8 @@ func (e *Engine) Reset(name string) bool {
 // breaker, budget and cooldown state, so a reload can never be used to
 // silently re-arm a rule whose circuit is open. A rule whose trigger
 // (signal, match, threshold or window) changed starts with an empty window.
+// Changing "per" folds the old targets into one rule-wide state, so a breaker
+// that was open for any of them keeps the rule off until it is reset.
 func (e *Engine) Reload(rules []config.Rule) {
 	e.mu.Lock()
 	old := make(map[string]*ruleState, len(e.rules))
@@ -356,15 +443,20 @@ func (e *Engine) Reload(rules []config.Rule) {
 	next := make([]*ruleState, 0, len(rules))
 	for _, r := range rules {
 		if rs, ok := old[r.Name]; ok {
+			if rs.cfg.Per != r.Per {
+				rs.collapse()
+			}
 			if !sameTrigger(rs.cfg, r) {
-				rs.window = nil
+				for _, t := range rs.targets {
+					t.clearWindow()
+				}
 			}
 			rs.cfg = r
 			next = append(next, rs)
 			delete(old, r.Name)
 			continue
 		}
-		next = append(next, &ruleState{cfg: r})
+		next = append(next, newRuleState(r))
 	}
 	e.rules = next
 	for name := range old {
@@ -384,8 +476,15 @@ func (e *Engine) SetDryRun(on bool) {
 	e.mu.Unlock()
 }
 
+// SetMaxActionsPerHour changes the agent-wide action budget; 0 = no cap.
+func (e *Engine) SetMaxActionsPerHour(n int) {
+	e.mu.Lock()
+	e.maxPerHour = n
+	e.mu.Unlock()
+}
+
 func sameTrigger(a, b config.Rule) bool {
-	return a.Signal == b.Signal && a.Threshold == b.Threshold && a.Window == b.Window && reflect.DeepEqual(a.Match, b.Match)
+	return a.Signal == b.Signal && a.Threshold == b.Threshold && a.Window == b.Window && a.Per == b.Per && reflect.DeepEqual(a.Match, b.Match)
 }
 
 // Status reports the state of every rule.
@@ -395,20 +494,41 @@ func (e *Engine) Status() []RuleStatus {
 	now := e.opts.Now()
 	out := make([]RuleStatus, 0, len(e.rules))
 	for _, rs := range e.rules {
-		rs.pruneActions(now)
-		out = append(out, RuleStatus{
-			Name:                rs.cfg.Name,
-			Signal:              string(rs.cfg.Signal),
-			WindowCount:         rs.sum(now),
-			Threshold:           rs.cfg.Threshold,
-			ActionsLastHour:     len(rs.actions),
-			MaxPerHour:          rs.cfg.MaxPerHour,
-			ConsecutiveFailures: rs.failures,
-			CircuitOpen:         rs.open,
-			CircuitReason:       rs.openReason,
-			InFlight:            rs.inFlight,
-			LastAction:          rs.lastAction,
-		})
+		st := RuleStatus{
+			Name:       rs.cfg.Name,
+			Signal:     string(rs.cfg.Signal),
+			Threshold:  rs.cfg.Threshold,
+			MaxPerHour: rs.cfg.MaxPerHour,
+			Per:        rs.cfg.Per,
+		}
+		for _, k := range rs.keys() {
+			t := rs.targets[k]
+			t.pruneActions(now)
+			ts := TargetStatus{
+				Target:              k,
+				WindowCount:         t.sum(now, rs.cfg.Window),
+				ActionsLastHour:     len(t.actions),
+				ConsecutiveFailures: t.failures,
+				CircuitOpen:         t.open,
+				CircuitReason:       t.openReason,
+				InFlight:            t.inFlight,
+				LastAction:          t.lastAction,
+			}
+			st.WindowCount += ts.WindowCount
+			st.ActionsLastHour += ts.ActionsLastHour
+			st.ConsecutiveFailures = max(st.ConsecutiveFailures, ts.ConsecutiveFailures)
+			if ts.CircuitOpen && !st.CircuitOpen {
+				st.CircuitOpen, st.CircuitReason = true, ts.CircuitReason
+			}
+			st.InFlight = st.InFlight || ts.InFlight
+			if ts.LastAction.After(st.LastAction) {
+				st.LastAction = ts.LastAction
+			}
+			if rs.cfg.Per != "" {
+				st.Targets = append(st.Targets, ts)
+			}
+		}
+		out = append(out, st)
 	}
 	return out
 }
@@ -429,22 +549,30 @@ func (e *Engine) Incidents(limit int) []Incident {
 	return out
 }
 
+// recordLookback is how far back record looks for an entry to collapse into.
+const recordLookback = 16
+
 // record appends to the bounded history. Repeated identical suppressions
-// (a flood during a cooldown) collapse into one entry with a count. Callers
-// hold e.mu.
+// (a flood during a cooldown) collapse into one entry with a count, also when
+// a few rules or targets alternate, so a flood cannot push the decisions that
+// matter out of the history. Callers hold e.mu.
 func (e *Engine) record(inc Incident) {
 	if e.opts.HistorySize < 0 {
 		return
 	}
 	n := len(e.history)
-	if n > 0 && inc.Outcome == OutcomeSuppressed {
-		last := &e.history[n-1]
-		if last.Outcome == OutcomeSuppressed && last.Rule == inc.Rule && last.Reason == inc.Reason {
-			if last.Count == 0 {
-				last.Count = 1
+	if inc.Outcome == OutcomeSuppressed {
+		for i := n - 1; i >= 0 && i >= n-recordLookback; i-- {
+			h := e.history[i]
+			if h.Rule != inc.Rule || h.Target != inc.Target {
+				continue
 			}
-			last.Count++
-			last.Time, last.Event = inc.Time, inc.Event
+			if h.Outcome != OutcomeSuppressed || h.Reason != inc.Reason {
+				break // something else happened to it since
+			}
+			inc.Count = max(h.Count, 1) + 1
+			copy(e.history[i:], e.history[i+1:])
+			e.history[n-1] = inc
 			return
 		}
 	}
@@ -459,7 +587,7 @@ func (e *Engine) record(inc Incident) {
 // setCircuitGauge exports a rule's breaker state. Callers hold e.mu.
 func (e *Engine) setCircuitGauge(rs *ruleState) {
 	v := 0.0
-	if rs.open {
+	if rs.anyOpen() {
 		v = 1
 	}
 	e.opts.Metrics.Set("healer_circuit_open", v, "rule", rs.cfg.Name)
@@ -467,6 +595,28 @@ func (e *Engine) setCircuitGauge(rs *ruleState) {
 
 // Wait blocks until in-flight remediations finish.
 func (e *Engine) Wait() { e.wg.Wait() }
+
+// Shutdown stops taking events and lets running remediations finish for up
+// to grace. After that they are cancelled, which does not count as a failure
+// of the rule. It reports whether everything finished in time.
+func (e *Engine) Shutdown(grace time.Duration) bool {
+	e.mu.Lock()
+	e.stopping = true
+	e.mu.Unlock()
+	done := make(chan struct{})
+	go func() { e.wg.Wait(); close(done) }()
+	t := time.NewTimer(grace)
+	defer t.Stop()
+	select {
+	case <-done:
+		e.cancel()
+		return true
+	case <-t.C:
+	}
+	e.cancel()
+	<-done
+	return false
+}
 
 func matches(r config.Rule, ev signals.Event) bool {
 	if r.Signal != ev.Kind {
@@ -502,51 +652,6 @@ func matches(r config.Rule, ev signals.Event) bool {
 	return true
 }
 
-func (rs *ruleState) add(now time.Time, n uint64) {
-	rs.window = append(rs.window, sample{at: now, n: n})
-}
-
-func (rs *ruleState) sum(now time.Time) uint64 {
-	cut := now.Add(-rs.cfg.Window)
-	i := 0
-	for i < len(rs.window) && !rs.window[i].at.After(cut) {
-		i++
-	}
-	rs.window = rs.window[i:]
-	var total uint64
-	for _, s := range rs.window {
-		total += s.n
-	}
-	return total
-}
-
-func (rs *ruleState) pruneActions(now time.Time) {
-	cut := now.Add(-time.Hour)
-	i := 0
-	for i < len(rs.actions) && !rs.actions[i].After(cut) {
-		i++
-	}
-	rs.actions = rs.actions[i:]
-}
-
-// blocked returns why a triggered rule may not act now, or "".
-func (rs *ruleState) blocked(now time.Time) string {
-	if rs.open {
-		return "circuit_open"
-	}
-	if rs.inFlight {
-		return "in_flight"
-	}
-	if !rs.lastAction.IsZero() && now.Sub(rs.lastAction) < rs.cfg.Cooldown {
-		return "cooldown"
-	}
-	rs.pruneActions(now)
-	if len(rs.actions) >= rs.cfg.MaxPerHour {
-		return "budget_exhausted"
-	}
-	return ""
-}
-
 // ---- persistence ----
 
 const stateVersion = 1
@@ -557,12 +662,16 @@ type persistedRule struct {
 	Failures      int         `json:"consecutive_failures,omitempty"`
 	CircuitOpen   bool        `json:"circuit_open,omitempty"`
 	CircuitReason string      `json:"circuit_reason,omitempty"`
+
+	// Targets holds the state of a rule with "per".
+	Targets map[string]persistedRule `json:"targets,omitempty"`
 }
 
 type persistedState struct {
 	Version int                      `json:"version"`
 	SavedAt time.Time                `json:"saved_at"`
 	Rules   map[string]persistedRule `json:"rules"`
+	Actions []time.Time              `json:"actions,omitempty"` // all rules, last hour
 }
 
 func (e *Engine) load() error {
@@ -589,19 +698,50 @@ func (e *Engine) load() error {
 		if !ok {
 			continue
 		}
-		rs.lastAction = p.LastAction
-		rs.actions = p.Actions
-		rs.pruneActions(now)
-		rs.failures = p.Failures
-		rs.open, rs.openReason = p.CircuitOpen, p.CircuitReason
 		restored++
-		if rs.open {
-			e.opts.Logger.Warn("restored rule with open circuit; remediation stays disabled until reset",
-				"rule", rs.cfg.Name, "reason", rs.openReason)
+		if p.used() {
+			rs.targets[""] = p.target(now)
+		}
+		for k, pt := range p.Targets {
+			rs.targets[k] = pt.target(now)
+		}
+		if rs.cfg.Per == "" && len(p.Targets) > 0 {
+			rs.collapse() // "per" was removed while the agent was down
+		}
+		for _, k := range rs.keys() {
+			if t := rs.targets[k]; t.open {
+				attrs := []any{"rule", rs.cfg.Name, "reason", t.openReason}
+				if k != "" {
+					attrs = append(attrs, "target", k)
+				}
+				e.opts.Logger.Warn("restored rule with open circuit; remediation stays disabled until reset", attrs...)
+			}
 		}
 	}
+	e.actions = pruneHour(st.Actions, now)
 	e.opts.Logger.Info("restored persisted state", "path", e.opts.StatePath, "rules", restored, "saved_at", st.SavedAt)
 	return nil
+}
+
+func (p persistedRule) used() bool {
+	return p.CircuitOpen || p.Failures > 0 || len(p.Actions) > 0 || !p.LastAction.IsZero()
+}
+
+func (p persistedRule) target(now time.Time) *target {
+	t := &target{lastAction: p.LastAction, lastEvent: p.LastAction, actions: p.Actions,
+		failures: p.Failures, open: p.CircuitOpen, openReason: p.CircuitReason}
+	t.pruneActions(now)
+	return t
+}
+
+func persist(t *target) persistedRule {
+	return persistedRule{
+		LastAction:    t.lastAction,
+		Actions:       append([]time.Time(nil), t.actions...),
+		Failures:      t.failures,
+		CircuitOpen:   t.open,
+		CircuitReason: t.openReason,
+	}
 }
 
 // save writes the breaker state atomically. It is a no-op without a state
@@ -619,15 +759,27 @@ func (e *Engine) save() {
 		e.mu.Unlock()
 		return
 	}
-	st := persistedState{Version: stateVersion, SavedAt: e.opts.Now().UTC(), Rules: make(map[string]persistedRule, len(e.rules))}
+	now := e.opts.Now()
+	e.actions = pruneHour(e.actions, now)
+	st := persistedState{Version: stateVersion, SavedAt: now.UTC(), Rules: make(map[string]persistedRule, len(e.rules)),
+		Actions: append([]time.Time(nil), e.actions...)}
 	for _, rs := range e.rules {
-		st.Rules[rs.cfg.Name] = persistedRule{
-			LastAction:    rs.lastAction,
-			Actions:       append([]time.Time(nil), rs.actions...),
-			Failures:      rs.failures,
-			CircuitOpen:   rs.open,
-			CircuitReason: rs.openReason,
+		var p persistedRule
+		for k, t := range rs.targets {
+			if k == "" {
+				targets := p.Targets
+				p = persist(t)
+				p.Targets = targets
+				continue
+			}
+			if pt := persist(t); pt.used() {
+				if p.Targets == nil {
+					p.Targets = map[string]persistedRule{}
+				}
+				p.Targets[k] = pt
+			}
 		}
+		st.Rules[rs.cfg.Name] = p
 	}
 	e.mu.Unlock()
 

@@ -13,8 +13,6 @@ import (
 	"github.com/mohsinkhanshaik/ebpf-self-healing-agent/internal/signals"
 )
 
-const pageSize = 4096
-
 // raiseMemory multiplies the memory.max of the event's cgroup by the rule's
 // factor, capped at max_memory. It fails (so the engine counts a failure and
 // eventually escalates) when there is no cgroup, no limit to raise, or the
@@ -27,6 +25,10 @@ func (r *Runner) raiseMemory(a config.Action, ev signals.Event) error {
 	if err != nil {
 		return err
 	}
+	// The kernel rounds memory.max down to a page. An unaligned cap would
+	// never be reached: every OOM would "raise" the limit to what it is.
+	pageSize := uint64(os.Getpagesize())
+	limit = limit / pageSize * pageSize
 	factor := a.Factor
 	if factor <= 1 {
 		factor = config.DefaultMemoryFactor
@@ -60,6 +62,9 @@ func (r *Runner) raiseMemory(a config.Action, ev signals.Event) error {
 	}
 	if err := os.WriteFile(file, []byte(strconv.FormatUint(next, 10)), 0); err != nil {
 		return fmt.Errorf("raise memory limit: %w", err)
+	}
+	if b, err := os.ReadFile(file); err == nil && strings.TrimSpace(string(b)) == s {
+		return fmt.Errorf("%s memory.max is still %d after raising it to %d", ev.Cgroup, cur, next)
 	}
 	return nil
 }

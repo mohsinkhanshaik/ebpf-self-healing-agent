@@ -21,6 +21,9 @@ type Probe struct{}
 // Load always fails on non-Linux systems.
 func Load([]string, *cgroups.Resolver, *slog.Logger) (*Probe, error) { return nil, ErrUnsupported }
 
+// Dropped always reports 0.
+func (p *Probe) Dropped() (uint64, error) { return 0, nil }
+
 // Attached returns nothing.
 func (p *Probe) Attached() []string { return nil }
 

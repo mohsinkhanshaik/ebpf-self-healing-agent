@@ -104,9 +104,14 @@ func (r *Registry) Value(name string, labels ...string) float64 {
 	return 0
 }
 
+var labelEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
+
 func formatLabels(kv []string) string {
-	if len(kv) == 0 {
+	switch len(kv) {
+	case 0:
 		return ""
+	case 2: // nearly every event increments one of these
+		return "{" + kv[0] + `="` + labelEscaper.Replace(kv[1]) + `"}`
 	}
 	type pair struct{ k, v string }
 	var ps []pair
@@ -114,14 +119,13 @@ func formatLabels(kv []string) string {
 		ps = append(ps, pair{kv[i], kv[i+1]})
 	}
 	sort.Slice(ps, func(i, j int) bool { return ps[i].k < ps[j].k })
-	esc := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
 	var b strings.Builder
 	b.WriteByte('{')
 	for i, p := range ps {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		fmt.Fprintf(&b, `%s="%s"`, p.k, esc.Replace(p.v))
+		fmt.Fprintf(&b, `%s="%s"`, p.k, labelEscaper.Replace(p.v))
 	}
 	b.WriteByte('}')
 	return b.String()

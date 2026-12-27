@@ -20,7 +20,7 @@ deps:
 generate:
 	cd internal/probe && go run github.com/cilium/ebpf/cmd/bpf2go \
 		-go-package probe -target bpfel -tags linux -no-strip \
-		-type event -type conn_key \
+		-type event -type conn_key -type cgroup_event \
 		agent ../../bpf/agent.bpf.c -- $(BPF_CFLAGS)
 
 build:

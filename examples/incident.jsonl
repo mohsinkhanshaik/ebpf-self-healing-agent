@@ -9,6 +9,9 @@
 {"kind":"process_exit","pid":5202,"comm":"queue-worker","signal":11}
 # a segfault elsewhere; it is a systemd service, so the generic rule restarts its unit
 {"kind":"crash_signal","pid":6001,"comm":"image-resizer","signal":11,"cgroup":"/system.slice/image-resizer.service","unit":"image-resizer.service"}
+{"kind":"process_crash","pid":6001,"comm":"image-resizer","signal":11,"cgroup":"/system.slice/image-resizer.service","unit":"image-resizer.service"}
+# another service crashes at the same time: with "per: unit" it is not held up by the first
+{"kind":"process_crash","pid":6002,"comm":"mailer","signal":11,"cgroup":"/system.slice/mailer.service","unit":"mailer.service"}
 # a pod is OOM-killed three times in ten minutes: it gets rescheduled
 {"kind":"oom_kill","pid":7001,"comm":"java","cgroup":"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod0b6e5c1a_2f3d_4e5f_8a9b_0c1d2e3f4a5b.slice","pod_uid":"0b6e5c1a-2f3d-4e5f-8a9b-0c1d2e3f4a5b"}
 {"kind":"oom_kill","pid":7002,"comm":"java","cgroup":"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod0b6e5c1a_2f3d_4e5f_8a9b_0c1d2e3f4a5b.slice","pod_uid":"0b6e5c1a-2f3d-4e5f-8a9b-0c1d2e3f4a5b"}

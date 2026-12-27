@@ -4,7 +4,9 @@
 //
 //   tracepoint/oom/mark_victim         -> OOM kills (reported at the victim's exit)
 //   tracepoint/signal/signal_generate  -> crash signals (SEGV, ABRT, BUS, FPE, ILL, KILL)
-//   tracepoint/sched/sched_process_exit-> exits of watched processes (filtered in kernel)
+//   tracepoint/sched/sched_process_exit-> exits of watched processes (filtered in kernel),
+//                                         and every process that died from a fault signal
+//   tracepoint/cgroup/cgroup_mkdir     -> names of new cgroups, for attribution
 //   kprobe/tcp_retransmit_skb          -> TCP retransmits (IPv4 + IPv6), aggregated per destination
 //
 // Discrete events go through a ring buffer. Retransmits are high-volume, so
@@ -22,6 +24,12 @@
 // (and sends EV_OOM_MARK, which user space keeps as a fallback), and the
 // victim's own exit, which runs in its context, sends EV_OOM_KILL with its
 // name and cgroup read in the kernel.
+//
+// Cgroup names: a service that crashes right after it starts lives in a cgroup
+// that systemd creates for that start and removes moments after the crash, too
+// fast for user space to look the ID up. So the kernel reports the path of
+// every new cgroup as it is created; the ring buffer keeps it ahead of any
+// event from a process inside it.
 
 #include <linux/bpf.h>
 #include <linux/ptrace.h>
@@ -38,6 +46,8 @@ enum event_kind {
 	EV_CRASH_SIGNAL = 2,
 	EV_PROCESS_EXIT = 3,
 	EV_OOM_MARK = 4,
+	EV_CGROUP_NEW = 5,
+	EV_PROCESS_CRASH = 6,
 };
 
 struct event {
@@ -50,6 +60,16 @@ struct event {
 	__u64 cgroup_id; // cgroup v2 ID of the task, 0 if not known in kernel
 	__u32 tid;       // OOM events: the thread mark_victim named
 	__u32 pad;
+};
+
+// Shares its first two fields with struct event, so user space can tell them
+// apart by kind.
+struct cgroup_event {
+	__u64 ts_ns;
+	__u32 kind;
+	__u32 len; // bytes in path, including the NUL
+	__u64 cgroup_id;
+	__u8 path[384];
 };
 
 struct comm_key {
@@ -65,8 +85,24 @@ struct conn_key {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
-	__uint(max_entries, 256 * 1024);
+	__uint(max_entries, 1024 * 1024);
 } events SEC(".maps");
+
+// Crash signals have their own buffer. Any user can send themselves signals
+// in a tight loop, and that must not push out OOM kills and real crashes,
+// which cost a process each.
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 512 * 1024);
+} signal_events SEC(".maps");
+
+// Events lost because the ring buffer was full.
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__type(key, __u32);
+	__type(value, __u64);
+	__uint(max_entries, 1);
+} dropped SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -92,6 +128,7 @@ struct {
 
 // Only used through a ring buffer pointer; this keeps it in BTF for bpf2go.
 const struct event *unused_event __attribute__((unused));
+const struct cgroup_event *unused_cgroup_event __attribute__((unused));
 
 // Tracepoint record layouts (stable ABI; see /sys/kernel/tracing/events/*/format).
 struct tp_common {
@@ -113,6 +150,14 @@ struct tp_signal_generate {
 	__s32 code;
 	char comm[TASK_COMM_LEN];
 	__s32 pid;
+};
+
+struct tp_cgroup {
+	struct tp_common common;
+	__s32 root; // hierarchy ID; 0 is the cgroup v2 hierarchy
+	__s32 level;
+	__u64 id;
+	__u32 path_loc; // __data_loc: length << 16 | offset from the record
 };
 
 // Kernel structs read with CO-RE; offsets are relocated against the running
@@ -138,11 +183,21 @@ struct task_struct {
 	struct task_struct *group_leader;
 } __attribute__((preserve_access_index));
 
-static __always_inline struct event *reserve(__u32 kind)
+static __always_inline void count_drop(void)
 {
-	struct event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
-	if (!e)
+	__u32 zero = 0;
+	__u64 *n = bpf_map_lookup_elem(&dropped, &zero);
+
+	if (n)
+		(*n)++; // per-CPU slot
+}
+
+static __always_inline struct event *init_event(struct event *e, __u32 kind)
+{
+	if (!e) {
+		count_drop();
 		return NULL;
+	}
 	e->ts_ns = bpf_ktime_get_ns();
 	e->kind = kind;
 	e->pid = 0;
@@ -153,6 +208,11 @@ static __always_inline struct event *reserve(__u32 kind)
 	e->pad = 0;
 	__builtin_memset(e->comm, 0, sizeof(e->comm));
 	return e;
+}
+
+static __always_inline struct event *reserve(__u32 kind)
+{
+	return init_event(bpf_ringbuf_reserve(&events, sizeof(struct event), 0), kind);
 }
 
 SEC("tracepoint/oom/mark_victim")
@@ -214,7 +274,7 @@ int handle_signal_generate(struct tp_signal_generate *ctx)
 	if (!is_crash_signal(sig))
 		return 0;
 
-	struct event *e = reserve(EV_CRASH_SIGNAL);
+	struct event *e = init_event(bpf_ringbuf_reserve(&signal_events, sizeof(*e), 0), EV_CRASH_SIGNAL);
 	if (!e)
 		return 0;
 	e->pid = ctx->pid;
@@ -224,6 +284,50 @@ int handle_signal_generate(struct tp_signal_generate *ctx)
 	if ((__u32)bpf_get_current_pid_tgid() == (__u32)ctx->pid)
 		e->cgroup_id = bpf_get_current_cgroup_id();
 	bpf_ringbuf_submit(e, 0);
+	return 0;
+}
+
+// Signals whose default action is to dump core: the process itself is broken.
+// SIGKILL is not one of them; somebody else decided that.
+static __always_inline int is_fault_signal(int sig)
+{
+	switch (sig) {
+	case 4:  // SIGILL
+	case 5:  // SIGTRAP
+	case 6:  // SIGABRT
+	case 7:  // SIGBUS
+	case 8:  // SIGFPE
+	case 11: // SIGSEGV
+	case 31: // SIGSYS
+		return 1;
+	}
+	return 0;
+}
+
+static __always_inline void fill_cgroup(struct tp_cgroup *ctx, struct cgroup_event *e)
+{
+	long n;
+
+	if (!e) {
+		count_drop();
+		return;
+	}
+	e->ts_ns = bpf_ktime_get_ns();
+	e->kind = EV_CGROUP_NEW;
+	e->cgroup_id = ctx->id;
+	n = bpf_probe_read_kernel_str(e->path, sizeof(e->path), (void *)ctx + (ctx->path_loc & 0xffff));
+	e->len = n > 0 ? n : 0;
+	bpf_ringbuf_submit(e, 0);
+}
+
+SEC("tracepoint/cgroup/cgroup_mkdir")
+int handle_cgroup_mkdir(struct tp_cgroup *ctx)
+{
+	if (ctx->root != 0)
+		return 0;
+	// To both buffers: in each, the name has to come before the events.
+	fill_cgroup(ctx, bpf_ringbuf_reserve(&events, sizeof(struct cgroup_event), 0));
+	fill_cgroup(ctx, bpf_ringbuf_reserve(&signal_events, sizeof(struct cgroup_event), 0));
 	return 0;
 }
 
@@ -243,16 +347,31 @@ int handle_process_exit(void *ctx)
 	if (tgid != tid)
 		return 0; // a thread, not the whole process
 
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	int code = BPF_CORE_READ(task, exit_code);
+	struct event *e;
+
 	bpf_get_current_comm(key.comm, sizeof(key.comm));
+	if (is_fault_signal(code & 0x7f)) {
+		e = reserve(EV_PROCESS_CRASH);
+		if (e) {
+			e->pid = tgid;
+			e->sig = code & 0x7f;
+			e->exit_code = code;
+			e->cgroup_id = bpf_get_current_cgroup_id();
+			__builtin_memcpy(e->comm, key.comm, sizeof(e->comm));
+			bpf_ringbuf_submit(e, 0);
+		}
+	}
+
 	if (!bpf_map_lookup_elem(&watched_comms, &key))
 		return 0;
 
-	struct event *e = reserve(EV_PROCESS_EXIT);
+	e = reserve(EV_PROCESS_EXIT);
 	if (!e)
 		return 0;
-	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 	e->pid = tgid;
-	e->exit_code = BPF_CORE_READ(task, exit_code);
+	e->exit_code = code;
 	e->cgroup_id = bpf_get_current_cgroup_id();
 	__builtin_memcpy(e->comm, key.comm, sizeof(e->comm));
 	bpf_ringbuf_submit(e, 0);

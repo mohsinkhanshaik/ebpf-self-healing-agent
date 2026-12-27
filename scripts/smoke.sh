@@ -70,6 +70,35 @@ rules:
     threshold: 2
     action: { type: exec, command: ["touch", "$work/retrans-v6.fired"] }
 EOF
+  cat >>"$work/healerd.yaml" <<EOF
+  # A process that handles SIGSEGV itself (JVMs do) has not crashed.
+  - name: real-crash
+    signal: process_crash
+    match: { comm: smoke-crash }
+    cooldown: 1ns
+    max_per_hour: 1000
+    action: { type: exec, command: ["sh", "-c", "echo \$HEALERD_COMM \$HEALERD_SIGNAL >> $work/crash.out"] }
+  - name: signal-sent
+    signal: crash_signal
+    match: { comm: smoke-crash, signals: [11] }
+    action: { type: exec, command: ["touch", "$work/signal-sent.fired"] }
+  # Every unit has its own breaker, and units that are gone by the time the
+  # event is handled are still attributed.
+  - name: per-unit
+    signal: process_crash
+    match: { cgroup: "/healer-smoke.slice/burst*.service", signals: [6] }
+    per: unit
+    cooldown: 1h
+    action: { type: exec, command: ["sh", "-c", "echo \${UNIT} >> $work/burst.out"] }
+  - name: injection
+    signal: process_crash
+    match: { signals: [8] }
+    action: { type: exec, command: ["sh", "-c", "cd $work && echo \${COMM} > injection.out"] }
+  - name: slow
+    signal: process_crash
+    match: { comm: smoke-slow }
+    action: { type: exec, command: ["sh", "-c", "sleep 1.5; touch $work/slow.done"] }
+EOF
   if [[ "${1:-}" == "with-late-rule" ]]; then
     cat >>"$work/healerd.yaml" <<EOF
   - name: late-exit
@@ -134,6 +163,40 @@ else
   skip "OOM kill (memory controller not available)"
 fi
 
+echo "== real crashes, not just signals"
+cp "$(type -P python3)" "$work/smoke-crash"
+"$work/smoke-crash" -c 'import os,signal; signal.signal(11, lambda *a: None); os.kill(os.getpid(), 11)'
+for _ in $(seq 20); do [[ -e "$work/signal-sent.fired" ]] && break; sleep 0.1; done
+sleep 0.3
+[[ -e "$work/signal-sent.fired" && ! -e "$work/crash.out" ]] && pass "a handled SIGSEGV is a crash_signal but not a process_crash" || flunk "handled SIGSEGV: $(cat "$work/crash.out" 2>&1)"
+# The faulting thread is not the main one; the process is still what crashed.
+"$work/smoke-crash" -c 'import ctypes,threading; t=threading.Thread(target=ctypes.string_at, args=(0,)); t.start(); t.join()' 2>/dev/null
+for _ in $(seq 20); do [[ -s "$work/crash.out" ]] && break; sleep 0.1; done
+[[ "$(cat "$work/crash.out" 2>/dev/null)" == "smoke-crash 11" ]] && pass "a segfault in a thread is reported once, as the process" || flunk "thread crash: '$(cat "$work/crash.out" 2>&1)'"
+
+echo "== units that vanish as they crash, one breaker each"
+cat >"$work/crash-in.sh" <<'EOF'
+echo $$ > "$1/cgroup.procs" && kill -ABRT $$
+EOF
+for i in $(seq 20); do
+  mkdir "$cg/burst$i.service"
+  bash "$work/crash-in.sh" "$cg/burst$i.service"
+  rmdir "$cg/burst$i.service"
+done 2>/dev/null
+for _ in $(seq 30); do [[ $(sort -u "$work/burst.out" 2>/dev/null | wc -l) -ge 20 ]] && break; sleep 0.1; done
+n=$(sort -u "$work/burst.out" 2>/dev/null | grep -c '^burst[0-9]*\.service$')
+[[ "$n" == 20 ]] && pass "20 of 20 short-lived units attributed and acted on" || flunk "only $n of 20 short-lived units attributed"
+
+echo "== process names are data, not code"
+cat >"$work/evil.py" <<'EOF'
+import ctypes, os
+ctypes.CDLL(None).prctl(15, b"$(touch pwned)", 0, 0, 0)
+os.kill(os.getpid(), 8)
+EOF
+python3 "$work/evil.py" 2>/dev/null
+for _ in $(seq 20); do [[ -s "$work/injection.out" ]] && break; sleep 0.1; done
+[[ -s "$work/injection.out" && ! -e "$work/pwned" ]] && pass "a process name with shell code in it stays a name ($(cat "$work/injection.out"))" || flunk "injection: $(ls "$work")"
+
 echo "== TCP retransmits (IPv4 and IPv6)"
 # A dummy interface drops everything it transmits, so connects to the
 # addresses behind it retransmit their SYN until they time out.
@@ -174,5 +237,33 @@ n=$(curl -fs "http://127.0.0.1:19464/incidents" | python3 -c 'import json,sys; p
 curl -fs http://127.0.0.1:19464/metrics | grep -q '^healer_circuit_open{rule="segv-watch"} 0' && pass "circuit gauge exported" || flunk "circuit gauge missing"
 
 curl -fs http://127.0.0.1:19464/metrics | grep -E '^healer_(events|remediations|config_reloads)' || true
+
+echo "== signal flood"
+metric() { curl -fs http://127.0.0.1:19464/metrics | awk -v m="$1" 'index($0, m) == 1 { s += $2 } END { printf "%d", s }'; }
+ticks() { awk '{ print $14 + $15 }' "/proc/$agent/stat"; }
+crashes='healer_events_total{signal="crash_signal"}'
+seen0=$(metric "$crashes"); log0=$(stat -c %s "$work/agent.log"); t0=$(ticks)
+crashed=$(wc -l <"$work/crash.out")
+(sleep 1.5; exec "$work/smoke-crash" -c 'import os; os.abort()') 2>/dev/null & # a real crash in the middle of it
+sent=$("$work/smoke-crash" -c '
+import os, signal, time
+signal.signal(11, lambda *a: None)
+p, end, n = os.getpid(), time.time() + 3, 0
+while time.time() < end:
+    os.kill(p, 11); n += 1
+print(n)')
+sleep 6 # losses are reported every 5s
+seen=$(($(metric "$crashes") - seen0)); lost=$(metric healer_events_dropped_total)
+grown=$(($(stat -c %s "$work/agent.log") - log0)); cpu=$(($(ticks) - t0))
+[[ "${sent:-0}" -gt 0 && $((seen + lost)) -ge $sent ]] && pass "$sent signals in 3s: $seen handled, $lost reported as lost" || flunk "flood: sent $sent, handled $seen, lost $lost"
+[[ $(wc -l <"$work/crash.out") -gt $crashed ]] && pass "a real crash during the flood got through" || flunk "a real crash was lost in the flood"
+[[ $grown -lt 20000 ]] && pass "the flood added $grown bytes of log (agent CPU: ${cpu}0 ms)" || flunk "the flood added $grown bytes of log"
+
+echo "== shutdown"
+cp "$(type -P python3)" "$work/smoke-slow"
+"$work/smoke-slow" -c 'import os; os.abort()' 2>/dev/null
+for _ in $(seq 20); do grep '"msg":"remediating"' "$work/agent.log" | grep -q '"rule":"slow"' && break; sleep 0.1; done
+kill -TERM "$agent"; wait "$agent"; rc=$?; agent=""
+[[ -e "$work/slow.done" && $rc -eq 0 ]] && pass "SIGTERM let the running remediation finish" || flunk "SIGTERM cut a remediation short (rc=$rc)"
 [[ $fail -eq 0 ]] || { echo "--- agent log"; cat "$work/agent.log"; exit 1; }
 echo "smoke: all checks passed"
