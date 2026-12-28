@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+version: "0.4.0"
+date-released: "2026-12-28"
+title: "healerd: an eBPF self-healing agent for Linux and Kubernetes"
+abstract: "healerd watches the Linux kernel with eBPF for out-of-memory kills, crashes, crash loops and TCP retransmits, and runs remediations behind thresholds, cooldowns, budgets, health checks and a circuit breaker."
+authors:
+  - family-names: Shaik
+    given-names: Mohsin Khan
+    orcid: "https://orcid.org/0009-0001-8004-5051"
+repository-code: "https://github.com/mohsinkhanshaik/ebpf-self-healing-agent"
+url: "https://mohsinkhanshaik.com/projects/ebpf-self-healing-agent"
+license: MIT
+keywords:
+  - "eBPF"
+  - "self-healing"
+  - "site reliability engineering"
+  - "Kubernetes"
+  - "Linux"
